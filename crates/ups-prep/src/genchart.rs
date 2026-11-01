@@ -20,6 +20,44 @@ type Asr = [(String, f64)];                     // (norm_word, start_ms)
 const MAX_HELD_MS: f64 = 8_000.0;
 type Spans = HashMap<usize, Span>;
 
+/// Degenerate-timing signature on ms-domain notes: same-track overlaps
+/// (two lyric lines interleaved onto one track by the merge) or an
+/// inhuman note pack inside the first second (unanchored words the
+/// aligner parked at t=0). Either means the chart shows wrong words at
+/// wrong times — no chart is better.
+fn timing_errors(chart: &Chart) -> Vec<String> {
+    let mut errs = Vec::new();
+    for (name, track) in &chart.tracks {
+        let mut ns: Vec<&Note> = track.iter().collect();
+        ns.sort_by_key(|n| n.start);
+        let n = ns.len();
+        if n == 0 {
+            continue;
+        }
+        let mut ov = 0usize;
+        for i in 1..n {
+            if ns[i].start < ns[i - 1].start + ns[i - 1].length - 20 {
+                ov += 1;
+            }
+        }
+        if ov >= 10 && ov as f64 >= 0.08 * n as f64 {
+            errs.push(format!("{name}: {ov} overlapping notes"));
+        }
+        let early: Vec<i64> =
+            ns.iter().map(|x| x.start).filter(|&s| s < 1000).collect();
+        if early.len() >= 5 {
+            let mut gaps: Vec<i64> =
+                early.windows(2).map(|w| w[1] - w[0]).collect();
+            gaps.sort();
+            if !gaps.is_empty() && gaps[gaps.len() / 2] < 130 {
+                errs.push(format!(
+                    "{name}: {} notes packed into t<1s", early.len()));
+            }
+        }
+    }
+    errs
+}
+
 // ---- melody.rs ports ---------------------------------------------------
 
 /// f0 curve → semitone positions (C2=0), NaN where unvoiced.
@@ -1001,7 +1039,7 @@ fn finish_chart(artist: &str, title: &str,
             chart.source["key"] = serde_json::json!(k);
         }
     }
-    if chart.validate().is_empty() {
+    if chart.validate().is_empty() && timing_errors(&chart).is_empty() {
         Some(chart)
     } else {
         None
@@ -1057,6 +1095,24 @@ pub fn generate_aligned(artist: &str, title: &str, lines: &[String],
         .collect();
     ws.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap()
                .then(a.3.cmp(&b.3)));
+
+    // leading unanchored dump: words the aligner couldn't place land in
+    // an inhuman pack at ~t=0 (median gap <200 ms inside the first 2 s).
+    // Drop that run — a missing pickup line beats phantom lyrics.
+    if ws.len() >= 5 {
+        let mut run = 1usize;
+        while run < ws.len() && ws[run].1 - ws[run - 1].1 < 400.0 {
+            run += 1;
+        }
+        if run >= 4 && ws[run - 1].1 < 2000.0 {
+            let mut gaps: Vec<f64> = (0..run - 1)
+                .map(|i| ws[i + 1].1 - ws[i].1).collect();
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            if !gaps.is_empty() && gaps[gaps.len() / 2] < 200.0 {
+                ws.drain(..run);
+            }
+        }
+    }
 
     // onset snap: confident words look back up to 240 ms (3 frames at
     // 80 ms) and a little forward; unheard words only lightly
