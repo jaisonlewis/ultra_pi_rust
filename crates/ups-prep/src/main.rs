@@ -347,6 +347,12 @@ fn prep_many(args: &Args, urls: &[String]) -> Result<()> {
     }
     let (mut ok, mut failed) = (0u32, 0u32);
     for (i, u) in expanded.iter().enumerate() {
+        if crate::models::CANCEL
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            say!("cancelled — stopping after {} done", ok);
+            break;
+        }
         if total > 1 {
             say!("==> [{}/{}] {}", i + 1, total, u);
         }
@@ -456,7 +462,7 @@ fn main() -> Result<()> {
     // the gui feature; without it the CLI usage error stands
     if std::env::args().len() == 1 {
         #[cfg(feature = "gui")]
-        return gui::run();
+        return gui::run(None);
         #[cfg(not(feature = "gui"))]
         {
             eprintln!("ups-prep: no arguments — see --help");
@@ -466,7 +472,7 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     #[cfg(feature = "gui")]
     if args.gui {
-        return gui::run();
+        return gui::run(Some(&args));
     }
     #[cfg(not(feature = "gui"))]
     if args.gui {

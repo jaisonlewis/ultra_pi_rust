@@ -227,6 +227,12 @@ pub fn find_bin(models: &Path, name: &str) -> Option<PathBuf> {
         .map(|_| PathBuf::from(name))
 }
 
+/// Set by the GUI's cancel button (or Ctrl-C in CLI) — the download
+/// loop polls it between chunks and bails, so a wedged fetch never
+/// has to be waited out.
+pub static CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn fetch(url: &str, dest: &Path, label: &str) -> Result<()> {
     say!("downloading {label}");
     let mut resp = reqwest::blocking::get(url)
@@ -234,23 +240,44 @@ fn fetch(url: &str, dest: &Path, label: &str) -> Result<()> {
     if !resp.status().is_success() {
         bail!("{label}: http {}", resp.status());
     }
-    let mut f = std::fs::File::create(dest)
-        .with_context(|| format!("{label}: create {}", dest.display()))?;
+    // land the bytes beside the target first and move into place on
+    // success — a failed fetch never leaves a truncated file that the
+    // "does it exist" checks above would mistake for installed
+    let part = dest.with_extension("part");
+    let mut f = std::fs::File::create(&part)
+        .with_context(|| format!("{label}: create {}", part.display()))?;
     let (mut buf, mut got, mut mark) = (vec![0u8; 1 << 20], 0u64, 0u64);
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let r = (|| -> Result<()> {
+        loop {
+            if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("{label}: cancelled");
+            }
+            let n = resp.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+            got += n as u64;
+            if got - mark >= 16 << 20 {
+                say!("  {label}: {} MB", got >> 20);
+                mark = got;
+            }
         }
-        f.write_all(&buf[..n])?;
-        got += n as u64;
-        if got - mark >= 128 << 20 {
-            say!("  {label}: {} MB", got >> 20);
-            mark = got;
+        Ok(())
+    })();
+    drop(f);
+    match r {
+        Ok(()) => {
+            std::fs::rename(&part, dest)
+                .with_context(|| format!("{label}: rename"))?;
+            say!("  {label}: {} MB done", got >> 20);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(e)
         }
     }
-    say!("  {label}: {} MB done", got >> 20);
-    Ok(())
 }
 
 fn untar(archive: &Path, into: &Path, label: &str) -> Result<()> {
@@ -334,8 +361,24 @@ pub fn fetch_tools(models: &Path) -> Result<()> {
 
     let exe = if cfg!(windows) { ".exe" } else { "" };
 
+    // a bundled tool that can't even print --version is a truncated
+    // download — refetch over it (the fetch lands .part files and only
+    // replaces on success, so a failed retry keeps what was there)
+    let dead = |p: &Path, name: &str| {
+        if !p.exists() {
+            return false;
+        }
+        match Command::new(p).arg("--version").output() {
+            Ok(o) if o.status.success() => false,
+            r => {
+                say!("{name}: not runnable ({r:?}) — refetching");
+                true
+            }
+        }
+    };
+
     let yt = bindir.join(format!("yt-dlp{exe}"));
-    if yt.exists() {
+    if yt.exists() && !dead(&yt, "yt-dlp") {
         say!("yt-dlp: present, skipping");
     } else {
         let name = if cfg!(windows) {
@@ -352,18 +395,39 @@ pub fn fetch_tools(models: &Path) -> Result<()> {
     }
 
     let ff = bindir.join(format!("ffmpeg{exe}"));
-    if ff.exists() {
+    if ff.exists() && !dead(&ff, "ffmpeg") {
         say!("ffmpeg: present, skipping");
     } else {
         #[cfg(windows)]
         {
             let arc = tmp.join("ffmpeg.zip");
-            fetch("https://www.gyan.dev/ffmpeg/builds/\
-                   ffmpeg-release-essentials.zip", &arc,
-                  "ffmpeg static (~80 MB)")?;
-            untar(&arc, &tmp, "ffmpeg")?;
-            copy_bins(&tmp, &bindir,
-                      &["ffmpeg.exe", "ffprobe.exe"])?;
+            // gyan.dev throttles/drops connections — GitHub's release
+            // CDN is the fallback mirror (BtbN essentials build)
+            let mirrors = [
+                ("https://www.gyan.dev/ffmpeg/builds/\
+                  ffmpeg-release-essentials.zip",
+                 "ffmpeg static (~80 MB)"),
+                ("https://github.com/BtbN/FFmpeg-Builds/releases/\
+                  download/latest/ffmpeg-master-latest-win64-gpl.zip",
+                 "ffmpeg static (~120 MB, mirror)"),
+            ];
+            let mut done = false;
+            let mut last: Option<anyhow::Error> = None;
+            for (url, label) in mirrors {
+                match fetch(url, &arc, label)
+                        .and_then(|_| untar(&arc, &tmp, "ffmpeg"))
+                        .and_then(|_| copy_bins(&tmp, &bindir,
+                              &["ffmpeg.exe", "ffprobe.exe"])) {
+                    Ok(()) => { done = true; break; }
+                    Err(e) => {
+                        say!("  {label}: {e:#} — trying next mirror");
+                        last = Some(e);
+                    }
+                }
+            }
+            if !done {
+                return Err(last.unwrap());
+            }
             let _ = std::fs::remove_file(&arc);
         }
         #[cfg(target_os = "linux")]

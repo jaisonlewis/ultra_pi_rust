@@ -13,12 +13,26 @@ const ERR: &str = "job://error ";
 const HIT: &str = "hit://";
 
 enum Job {
-    Prep,
     Queue,
     Search,
     Batch,
     Models,
     Tools,
+}
+
+/// One prepared song in the on-screen job list — fills in as the
+/// pipeline prints its `[i/total] artist — title` markers, so a
+/// playlist line expands into its real member songs.
+#[derive(Clone, PartialEq)]
+enum JobState {
+    Running,
+    Done,
+    Failed,
+}
+
+struct JobItem {
+    label: String,
+    state: JobState,
 }
 
 fn add_tools_to_path(models_dir: &str) {
@@ -125,7 +139,20 @@ fn tool_on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn run() -> anyhow::Result<()> {
+/// First existing dir wins: explicit --models/--library args, then
+/// saved prefs, then $UPS_MODELS_DIR / "models". A relative "models"
+/// in prefs only ever resolved against the launch cwd — meaningless
+/// for a double-clicked binary, so don't let it shadow real dirs.
+fn pick_dir<'a>(cands: &[&'a str]) -> &'a str {
+    cands.iter()
+        .find(|c| !c.is_empty() && Path::new(c).is_dir())
+        .copied()
+        .unwrap_or_else(|| cands.first().copied().unwrap_or("models"))
+}
+
+pub fn run(cli: Option<&crate::Args>) -> anyhow::Result<()> {
+    let cli_models = cli.map(|a| a.models.clone());
+    let cli_lib = cli.map(|a| a.library.clone());
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ultra Pi Star — song prep")
@@ -133,7 +160,7 @@ pub fn run() -> anyhow::Result<()> {
             .with_min_inner_size([560.0, 460.0]),
         ..Default::default()
     };
-    eframe::run_native("Ultra Pi Star — song prep", opts, Box::new(|cc| {
+    eframe::run_native("Ultra Pi Star — song prep", opts, Box::new(move |cc| {
         // boombox skin to match the web UI: warm charcoal, phosphor
         // amber accents
         let mut v = egui::Visuals::dark();
@@ -150,13 +177,13 @@ pub fn run() -> anyhow::Result<()> {
         v.widgets.active.fg_stroke.color =
             egui::Color32::from_rgb(0x1a, 0x12, 0x08);
         cc.egui_ctx.set_visuals(v);
-        Ok(Box::new(PrepApp::default()))
+        Ok(Box::new(PrepApp::new(
+            cli_models.as_deref(), cli_lib.as_deref())))
     }))
     .map_err(|e| anyhow::anyhow!("window: {e}"))
 }
 
 struct PrepApp {
-    source: String,
     queue: String,
     library: String,
     models: String,
@@ -169,6 +196,8 @@ struct PrepApp {
     search: String,
     hits: Vec<(String, String, bool, bool)>, // url,label,in-lib,checked
     packs: Vec<(String, bool)>,   // language pack id → selected
+    jobs: Vec<JobItem>,                 // songs seen so far this run
+    jobs_total: usize,                  // last [i/total] count
     busy: bool,
     status: String,
     log: std::collections::VecDeque<String>,
@@ -181,14 +210,25 @@ struct PrepApp {
     setup_open: bool,                   // user manually toggled the card
 }
 
-impl Default for PrepApp {
-    fn default() -> Self {
+impl PrepApp {
+    fn new(cli_models: Option<&Path>, cli_library: Option<&Path>)
+            -> Self {
         let prefs = load_prefs();
-        let models = if prefs.models.is_empty() {
-            std::env::var("UPS_MODELS_DIR")
-                .unwrap_or_else(|_| "models".into())
+        let env_models = std::env::var("UPS_MODELS_DIR")
+            .unwrap_or_else(|_| "models".into());
+        let cli_m = cli_models
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let models = pick_dir(&[&cli_m, &prefs.models, &env_models])
+            .to_string();
+        let cli_l = cli_library
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // library "." is the CLI default, not a choice — prefs beat it
+        let library = if cli_l != "." && !cli_l.is_empty() {
+            cli_l
         } else {
-            prefs.models
+            prefs.library
         };
         let sel = crate::models::load_packs(
             std::path::Path::new(&models));
@@ -200,9 +240,8 @@ impl Default for PrepApp {
             .map(|(s, ..)| (format!("font:{s}"),
                             sel.contains(&format!("font:{s}")))));
         PrepApp {
-            source: String::new(),
             queue: String::new(),
-            library: prefs.library,
+            library,
             models,
             artist: String::new(),
             title: String::new(),
@@ -215,6 +254,8 @@ impl Default for PrepApp {
             packs,
             busy: false,
             status: String::new(),
+            jobs: Vec::new(),
+            jobs_total: 0,
             log: std::collections::VecDeque::new(),
             rx: None,
             tools: None,
@@ -223,12 +264,10 @@ impl Default for PrepApp {
             setup_open: false,
         }
     }
-}
 
-impl PrepApp {
     fn args(&self, batch: bool) -> crate::Args {
         crate::Args {
-            source: self.source.trim().to_string(),
+            source: String::new(),
             library: PathBuf::from(self.library.trim()),
             models: if self.models.trim().is_empty() {
                 PathBuf::from("models")
@@ -262,10 +301,14 @@ impl PrepApp {
         self.rx = Some(rx);
         self.busy = true;
         self.status = "working…".into();
+        self.jobs.clear();
+        self.jobs_total = 0;
+        crate::models::CANCEL.store(
+            false, std::sync::atomic::Ordering::Relaxed);
         add_tools_to_path(&self.models_dir());
         // missing models don't hard-fail (prep degrades gracefully),
         // but a first-timer should know *why* output is limited
-        if matches!(job, Job::Prep | Job::Queue | Job::Batch) {
+        if matches!(job, Job::Queue | Job::Batch) {
             let s = self.model_step();
             if !s.ok {
                 self.log.push_back(format!(
@@ -284,8 +327,6 @@ impl PrepApp {
                 .map(|(id, _)| id.clone()).collect();
         std::thread::spawn(move || {
             let r = match job {
-                Job::Prep => crate::prep_many(&args,
-                                              &[args.source.clone()]),
                 Job::Queue => crate::prep_many(&args, &queue_urls),
                 Job::Search => crate::yt_search(&args, &query, 15)
                     .map(|hits| {
@@ -354,6 +395,16 @@ impl PrepApp {
             ok: self.model_status.as_ref().unwrap().ok,
             detail: self.model_status.as_ref().unwrap().detail.clone(),
         }
+    }
+
+    /// `[3/38] Artist — Title` log line → (3, 38, "Artist — Title").
+    fn job_marker(m: &str) -> Option<(usize, usize, String)> {
+        let m = m.trim_start();
+        let close = m.strip_prefix('[')?.find(']')?;
+        let (num, rest) = m[1..close].split_once('/')?;
+        let name = m[close + 1..].trim();
+        Some((num.parse().ok()?, rest.parse().ok()?,
+              name.to_string()))
     }
 
     /// One checklist row: ✓/✗ marker, step name, detail, action.
@@ -494,7 +545,18 @@ impl eframe::App for PrepApp {
             for m in drained {
                 if m == DONE {
                     self.busy = false;
-                    self.status = "done".into();
+                    let done = self.jobs.iter()
+                        .filter(|j| j.state == JobState::Done).count();
+                    self.status = if self.jobs.is_empty() {
+                        "done".into()
+                    } else {
+                        format!("done — {}/{} songs", done,
+                                self.jobs.len())
+                    };
+                    for it in self.jobs.iter_mut()
+                            .filter(|j| j.state == JobState::Running) {
+                        it.state = JobState::Done;
+                    }
                     crate::set_log_sink(None);
                     self.log.push_back("— finished —".into());
                     // a Models job just wrote new files — recheck
@@ -512,6 +574,25 @@ impl eframe::App for PrepApp {
                         self.hits.push((u.to_string(), l.to_string(),
                                         hv == "true", false));
                     }
+                } else if let Some((i, n, name)) = Self::job_marker(&m) {
+                    // [i/N] Artist — Title — a song just started
+                    while self.jobs.len() < i - 1 {
+                        self.jobs.push(JobItem {
+                            label: format!("song {}", self.jobs.len() + 1),
+                            state: JobState::Done,
+                        });
+                    }
+                    for it in self.jobs.iter_mut()
+                            .filter(|j| j.state == JobState::Running) {
+                        it.state = JobState::Done;
+                    }
+                    self.jobs.push(JobItem {
+                        label: name, state: JobState::Running });
+                    self.jobs_total = n;
+                } else if m.trim_start().starts_with("failed:")
+                        && self.jobs.last()
+                            .is_some_and(|j| j.state == JobState::Running) {
+                    self.jobs.last_mut().unwrap().state = JobState::Failed;
                 } else {
                     // cap the pane — batch over a big library would
                     // otherwise grow without bound
@@ -539,6 +620,15 @@ impl eframe::App for PrepApp {
             ui.horizontal(|ui| {
                 if self.busy {
                     ui.spinner();
+                    if ui.small_button("cancel")
+                        .on_hover_text(
+                            "stop the current job — the download loop \
+                             aborts at the next chunk")
+                        .clicked()
+                    {
+                        crate::models::CANCEL.store(
+                            true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 ui.label(&self.status);
             });
@@ -547,10 +637,9 @@ impl eframe::App for PrepApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Ultra Pi Star — song prep");
             ui.label(
-                "Paste a YouTube link — a single video or a whole \
-                 playlist — or pick a media file; the song lands in \
-                 the library folder as a complete stick-format entry \
-                 (karaoke video, chart, art).",
+                "Paste links below — each becomes a karaoke-ready \
+                 song in the library folder (karaoke video, chart, \
+                 art). A playlist link prepares every video in it.",
             );
             ui.add_space(6.0);
 
@@ -558,23 +647,184 @@ impl eframe::App for PrepApp {
             ui.add_space(6.0);
 
             let can_act = !self.busy;
+
+            // --- the job: links in, prepared songs out --------------
             ui.add_enabled_ui(can_act, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(
+                        "Prepare — one link or file per line:")
+                        .strong());
+                    if ui.small_button("add a media file…")
+                        .on_hover_text(
+                            "pick a local mp4/mkv/mp3 — its path goes \
+                             in as a line")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("media", &[
+                                "mp4", "mkv", "webm", "mp3",
+                                "m4a", "ogg", "wav", "flac",
+                            ])
+                            .pick_file()
+                        {
+                            self.queue.push_str(
+                                &p.display().to_string());
+                            self.queue.push('\n');
+                        }
+                    }
+                });
+                ui.label(egui::RichText::new(
+                    "a YouTube video, a whole playlist, or a media \
+                     file path — playlists expand to every video")
+                    .weak().small());
+                ui.add(egui::TextEdit::multiline(&mut self.queue)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(
+                        "https://youtube.com/playlist?list=…\n\
+                         https://youtu.be/…\n\
+                         C:\\Music\\song.mp4"));
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let queue_ok = !self.library.trim().is_empty()
+                        && self.queue.lines()
+                            .any(|l| !l.trim().is_empty());
+                    let go = egui::Button::new(
+                        egui::RichText::new("▶  Prepare").strong())
+                        .fill(egui::Color32::from_rgb(0x66, 0x50, 0x1e));
+                    if ui
+                        .add_enabled(can_act && queue_ok, go)
+                        .on_hover_text(
+                            "download → normalize → separate → chart \
+                             every line above, in order")
+                        .clicked()
+                    {
+                        self.start(Job::Queue);
+                    }
+                    if self.library.trim().is_empty() {
+                        ui.label(egui::RichText::new(
+                            "set the Library folder in Options first")
+                            .weak());
+                    }
+                });
+            });
+
+            // --- live job list — one LED per song --------------------
+            if !self.jobs.is_empty() {
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    let done = self.jobs.iter()
+                        .filter(|j| j.state == JobState::Done).count();
+                    let failed = self.jobs.iter()
+                        .filter(|j| j.state == JobState::Failed).count();
+                    let mut head = format!(
+                        "{done} of {} done",
+                        self.jobs_total.max(self.jobs.len()));
+                    if failed > 0 {
+                        head.push_str(&format!(" · {failed} failed"));
+                    }
+                    ui.label(egui::RichText::new(head).weak().small());
+                    for it in &self.jobs {
+                        let (mark, col) = match it.state {
+                            JobState::Done =>
+                                ("●", egui::Color32::from_rgb(
+                                    60, 180, 90)),
+                            JobState::Failed =>
+                                ("✗", egui::Color32::from_rgb(
+                                    220, 80, 70)),
+                            JobState::Running =>
+                                ("◐", egui::Color32::from_rgb(
+                                    0xff, 0xb5, 0x45)),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(mark).color(col));
+                            ui.label(&it.label);
+                        });
+                    }
+                    let queued =
+                        self.jobs_total.saturating_sub(self.jobs.len());
+                    if queued > 0 {
+                        ui.label(egui::RichText::new(
+                            format!("○ {queued} more queued"))
+                            .weak());
+                    }
+                });
+            }
+            ui.add_space(6.0);
+
+            ui.add_enabled_ui(can_act, |ui| {
+                // --- find songs — adds links to the box above --------
+                ui.horizontal(|ui| {
+                    ui.label("Find songs:").on_hover_text(
+                        "search YouTube without leaving the window — \
+                         check the results you want and 'Queue \
+                         checked' adds their links to the box above");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(330.0)
+                            .hint_text("artist title…"))
+                        .on_hover_text(
+                            "e.g. 'fleetwood mac dreams' — Enter \
+                             searches too");
+                    let go = resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(
+                            egui::Key::Enter));
+                    if (ui.button("Search")
+                            .on_hover_text("search YouTube")
+                            .clicked() || go)
+                        && !self.search.trim().is_empty()
+                    {
+                        self.hits.clear();
+                        self.start(Job::Search);
+                    }
+                    let any = self.hits.iter().any(|h| h.3);
+                    if ui.add_enabled(any,
+                            egui::Button::new("Queue checked"))
+                        .on_hover_text(
+                            "append the ticked results to the box \
+                             above")
+                        .clicked()
+                    {
+                        for h in self.hits.iter().filter(|h| h.3) {
+                            self.queue.push_str(&h.0);
+                            self.queue.push('\n');
+                        }
+                        self.hits.retain(|h| !h.3);
+                    }
+                });
+                if !self.hits.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for h in &mut self.hits {
+                                ui.horizontal(|ui| {
+                                    let cb = egui::Checkbox::new(
+                                        &mut h.3, &h.1);
+                                    if h.2 {
+                                        ui.add_enabled(false, cb)
+                                            .on_hover_text(
+                                                "already in the \
+                                                 library");
+                                    } else {
+                                        ui.add(cb);
+                                    }
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Options")
+                    .default_open(false)
+                    .show(ui, |ui| {
                 egui::Grid::new("form")
                     .num_columns(3)
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
-                        Self::field(ui, "Song", &mut self.source,
-                            "YouTube link, playlist URL, or a local \
-                             media file — 'Prepare song' runs the \
-                             full pipeline on it",
-                            Some(|| {
-                                rfd::FileDialog::new()
-                                    .add_filter("media", &[
-                                        "mp4", "mkv", "webm", "mp3",
-                                        "m4a", "ogg", "wav", "flac",
-                                    ])
-                                    .pick_file()
-                            }));
                         Self::field(ui, "Library", &mut self.library,
                             "destination root for prepared songs — \
                              the folder tree that syncs to the \
@@ -678,114 +928,18 @@ impl eframe::App for PrepApp {
                         });
                     });
 
-                ui.add_space(4.0);
-                ui.label("Queue — links or playlist URLs, one per \
-                          line:")
-                    .on_hover_text(
-                        "each line is one source: a YouTube video, a \
-                         playlist URL (expands to every video), or a \
-                         local file path — 'Prepare queue' runs them \
-                         in order and keeps going past failures");
-                ui.add(egui::TextEdit::multiline(&mut self.queue)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(
-                        "https://youtube.com/playlist?list=…\n\
-                         https://youtu.be/…"));
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Find songs:").on_hover_text(
-                        "search YouTube without leaving the window — \
-                         check the results you want and 'Queue \
-                         checked' adds their links to the queue box");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(330.0)
-                            .hint_text("artist title…"))
-                        .on_hover_text(
-                            "e.g. 'fleetwood mac dreams' — Enter \
-                             searches too");
-                    let go = resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(
-                            egui::Key::Enter));
-                    if (ui.button("Search")
-                            .on_hover_text("search YouTube")
-                            .clicked() || go)
-                        && !self.search.trim().is_empty()
-                    {
-                        self.hits.clear();
-                        self.start(Job::Search);
-                    }
-                    let any = self.hits.iter().any(|h| h.3);
-                    if ui.add_enabled(any,
-                            egui::Button::new("Queue checked"))
-                        .on_hover_text(
-                            "append the ticked results to the queue \
-                             box above")
-                        .clicked()
-                    {
-                        for h in self.hits.iter().filter(|h| h.3) {
-                            self.queue.push_str(&h.0);
-                            self.queue.push('\n');
-                        }
-                        self.hits.retain(|h| !h.3);
-                    }
-                });
-                if !self.hits.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .max_height(120.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for h in &mut self.hits {
-                                ui.horizontal(|ui| {
-                                    let cb = egui::Checkbox::new(
-                                        &mut h.3, &h.1);
-                                    if h.2 {
-                                        ui.add_enabled(false, cb)
-                                            .on_hover_text(
-                                                "already in the \
-                                                 library");
-                                    } else {
-                                        ui.add(cb);
-                                    }
-                                });
-                            }
-                        });
-                }
+                    });
             });
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let prep_ok = !self.source.trim().is_empty()
-                    && !self.library.trim().is_empty();
-                if ui
-                    .add_enabled(can_act && prep_ok,
-                                 egui::Button::new("Prepare song"))
-                    .on_hover_text(
-                        "download/normalize/separate/chart this song")
-                    .clicked()
-                {
-                    self.start(Job::Prep);
-                }
-                let queue_ok = !self.library.trim().is_empty()
-                    && self.queue.lines()
-                        .any(|l| !l.trim().is_empty());
-                if ui
-                    .add_enabled(can_act && queue_ok,
-                                 egui::Button::new("Prepare queue"))
-                    .on_hover_text(
-                        "process every link in the queue box — \
-                         playlist URLs expand to all their videos")
-                    .clicked()
-                {
-                    self.start(Job::Queue);
-                }
+                ui.label(egui::RichText::new("maintenance:").weak());
                 let batch_ok = !self.library.trim().is_empty();
                 if ui
                     .add_enabled(can_act && batch_ok,
                                  egui::Button::new(
-                                     "Regenerate library charts"))
+                                     "regenerate library charts")
+                                     .small())
                     .on_hover_text(
                         "re-run ASR + pitch + chart generation on \
                          every generated chart under the library")
@@ -795,7 +949,8 @@ impl eframe::App for PrepApp {
                 }
                 if ui
                     .add_enabled(can_act,
-                                 egui::Button::new("Download models"))
+                                 egui::Button::new("download models")
+                                     .small())
                     .on_hover_text(
                         "fetch sherpa binaries + spleeter + parakeet \
                          + rmvpe (~900 MB) into the models dir")
