@@ -622,24 +622,24 @@ fn sung_spans(spans: &mut Spans, texts: &[String], times: &[f64],
 }
 
 /// Words under MIN_WORD_MS merge forward into the next word.
+///
+/// Merging is capped at two words — when a line's span is wrong (a
+/// shifted LRC onset landed on the next line's territory), every word
+/// clamps onto the same boundary and an uncapped merge swallows the
+/// whole line into one giant token at the wrong time. Better a short
+/// note than a line-sized one.
 fn merge_short(spans: &mut Vec<(String, f64, f64)>) {
-    let mut i = 0;
-    while i < spans.len() {
-        let (w, s, e) = spans[i].clone();
-        if e - s < MIN_WORD_MS && i + 1 < spans.len() {
-            let (nw, _, ne) = spans[i + 1].clone();
-            spans[i + 1] = (format!("{w} {nw}"), s, ne);
-        }
-        i += 1;
-    }
     let mut out: Vec<(String, f64, f64)> = Vec::new();
     let mut i = 0;
     while i < spans.len() {
-        let (w, s, e) = &spans[i];
-        if e - s < MIN_WORD_MS && i + 1 < spans.len() {
-            // merged already forward — drop
+        let (w, s, e) = spans[i].clone();
+        if e - s < MIN_WORD_MS && i + 1 < spans.len()
+            && w.split_whitespace().count() < 2
+        {
+            let (nw, _, ne) = spans[i + 1].clone();
+            spans[i + 1] = (format!("{w} {nw}"), s, ne);
         } else {
-            out.push((w.clone(), *s, *e));
+            out.push((w, s, e));
         }
         i += 1;
     }
@@ -912,6 +912,16 @@ pub fn generate(artist: &str, title: &str,
         }
     }
     all_words = merged;
+
+    // anchoring failed when merged multi-word tokens dominate — the
+    // spans collapsed and the merge had to glue words back together.
+    // No chart beats a chart whose lines show at the wrong time.
+    let merged_n = all_words.iter()
+        .filter(|(w, _, _, _)| w.split_whitespace().count() >= 2)
+        .count();
+    if merged_n as f64 > 0.20 * all_words.len() as f64 {
+        return None;
+    }
 
     let source = serde_json::json!({
         "type": "generated",

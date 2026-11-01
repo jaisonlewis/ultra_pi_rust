@@ -619,7 +619,7 @@ fn prep(args: &Args) -> Result<()> {
     if !args.no_separate && separate::have_models(&args.models) {
         let inst = stem_path("inst.mp4");
         let voc = stem_path("vocals.wav");
-        if !inst.exists() || !voc.exists() {
+        if !fresh_enough(&inst, &media) || !fresh_enough(&voc, &media) {
             stage("separating vocals");
             match separate::separate_stems(&media, &args.models) {
                 Ok((vocals, accomp)) => {
@@ -649,7 +649,7 @@ fn prep(args: &Args) -> Result<()> {
     if asr::have_models(&args.models) {
         stage("transcribing (asr)");
         let voc = stem_path("vocals.wav");
-        let stem = voc.exists().then_some(voc.as_path());
+        let stem = fresh_enough(&voc, &media).then_some(voc.as_path());
         match asr::transcribe_media(&media, stem, &args.models) {
             Ok(o) => {
                 say!("asr: {} words ({}, lang {})",
@@ -938,6 +938,18 @@ fn run_batch(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Derived file exists and isn't older than the media it's derived
+/// from — re-downloaded/remuxed media invalidates stale stems instead
+/// of silently reusing them.
+fn fresh_enough(p: &Path, media: &Path) -> bool {
+    match (p.metadata(), media.metadata()) {
+        (Ok(d), Ok(m)) => {
+            d.modified().ok() >= m.modified().ok()
+        }
+        _ => false,
+    }
+}
+
 /// Re-chart one library song; Ok(false) = nothing usable produced.
 fn batch_one(args: &Args, song: &ups_core::catalog::Song) -> Result<bool> {
     let stem = song.media.file_stem().unwrap_or_default()
@@ -992,7 +1004,8 @@ fn batch_one(args: &Args, song: &ups_core::catalog::Song) -> Result<bool> {
                 Vec::new()
             } else {
             let voc = song.dir.join(format!("{stem}.vocals.wav"));
-            let stem_ref = voc.exists().then_some(voc.as_path());
+            let stem_ref = fresh_enough(&voc, &song.media)
+                .then_some(voc.as_path());
             match asr::transcribe_media(&song.media, stem_ref,
                                         &args.models) {
             Ok(o) => {
@@ -1267,7 +1280,9 @@ fn gen_chart(args: &Args, media: &Path, artist: &str, title: &str,
         || (cached_curve.is_none() && rmvpe::have_model(&args.models));
     let audio16 = want_audio.then(|| {
         let voc = media.with_extension("vocals.wav");
-        if voc.exists() {
+        // a stem older than the media was split from a previous file —
+        // aligning against it would chart the wrong timeline
+        if fresh_enough(&voc, media) {
             ff::read_wav_f32(&voc).map(|(s, _, _)| s).ok()
         } else {
             ff::decode_f32(media, 16000, 1).ok()
