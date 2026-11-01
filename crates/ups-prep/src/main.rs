@@ -718,14 +718,19 @@ fn prep(args: &Args) -> Result<()> {
               grab a whisper pack via Download models");
     }
 
-    // phase 2 — chart: import + chroma-align to THIS media, then bake
-    // to absolute media-ms so the player needs no warp machinery
+    // phase 2 — chart: USDB text first (CTC-aligned to THIS media),
+    // provider lyrics next, merge/ASR only when nothing else can
     if let Some(chart_path) = &args.chart {
         stage("importing chart");
         let mut chart = ups_core::chart::load_chart(chart_path);
         ups_core::romanize::romanize_chart(&mut chart);
         let dest = stem_path("upsong");
-        if (chart.bpm() - 15000.0).abs() > 1.0 {
+        // the import's own lyric text is human-authored — CTC-aligning
+        // IT to the stem beats chroma-warping the whole beat grid
+        if usdb_aligned_chart(&args, &media, &artist, &title, &chart,
+                              &dest, asr_lang.as_deref(), None).is_some() {
+            // done — measured onsets, same words
+        } else if (chart.bpm() - 15000.0).abs() > 1.0 {
             stage("aligning chart to media");
             match align::align_chart(&chart, &media, None) {
                 Ok(Some(res)) => {
@@ -749,9 +754,21 @@ fn prep(args: &Args) -> Result<()> {
         let n: usize = chart.tracks.values().map(|v| v.len()).sum();
         say!("chart: {n} notes → {}", dest.display());
     } else {
-        gen_chart(&args, &media, &artist, &title, &asr_words,
-                  &stem_path("upsong"), &recs, rec.as_ref(),
-                  asr_lang.as_deref(), None);
+        let dest = stem_path("upsong");
+        // a chart-library drop for this song is human-authored text —
+        // align IT before provider lyrics get a pass
+        let done = find_import(&args.library, &artist, &title)
+            .is_some_and(|imp| {
+                stage("aligning imported chart (ctc)");
+                usdb_aligned_chart(&args, &media, &artist, &title, &imp,
+                                   &dest, asr_lang.as_deref(), None)
+                .is_some()
+            });
+        if !done {
+            gen_chart(&args, &media, &artist, &title, &asr_words,
+                      &dest, &recs, rec.as_ref(),
+                      asr_lang.as_deref(), None);
+        }
     }
 
     stage("fetching artwork");
@@ -903,9 +920,12 @@ fn run_batch(args: &Args) -> Result<()> {
     let total = songs.len();
     let (mut redone, mut skipped, mut failed) = (0u32, 0u32, 0u32);
     for (i, song) in songs.iter().enumerate() {
-        // an imported (non-generated) chart is human-timed — keep it;
-        // a chart already made by the ctc aligner is current — keep
-        // it too so interrupted sweeps resume instead of redoing
+        // an imported (non-generated) chart is human-authored text —
+        // don't leave it: CTC-align ITS words to the vocal stem so the
+        // beats become measured onsets for THIS media. Keep the raw
+        // import only when alignment can't lock on.
+        // A chart already made by the ctc aligner is current — skip so
+        // interrupted sweeps resume instead of redoing.
         if let Some(cp) = &song.chart {
             let c = ups_core::chart::load_chart(cp);
             let gen = c.headers.get("CREATOR")
@@ -913,7 +933,28 @@ fn run_batch(args: &Args) -> Result<()> {
                 || c.source["type"].as_str() == Some("generated");
             let aligned = c.source["lyrics"].as_str()
                 .is_some_and(|v| v.starts_with("ctc-"));
-            if !gen || (aligned && !args.force) {
+            if aligned && !args.force {
+                skipped += 1;
+                continue;
+            }
+            if !gen && song.media.is_file() {
+                say!("[{}/{}] {} — {} (usdb align)",
+                         i + 1, total, song.artist, song.title);
+                let stem = song.media.file_stem()
+                    .unwrap_or_default().to_string_lossy().into_owned();
+                let ana = song.dir.join(format!("{stem}.analysis.json"));
+                let lang = read_cached_asr(&ana).and_then(|x| x.1);
+                if usdb_aligned_chart(
+                        args, &song.media, &song.artist, &song.title,
+                        &c, cp, lang.as_deref(),
+                        read_cached_pitch(&ana)).is_some() {
+                    redone += 1;
+                } else {
+                    skipped += 1;
+                }
+                continue;
+            }
+            if !gen {
                 skipped += 1;
                 continue;
             }
@@ -1066,10 +1107,16 @@ fn batch_one(args: &Args, song: &ups_core::catalog::Song) -> Result<bool> {
                  r.synced.len(), r.artist_name, r.track_name, r.source);
     }
 
-    let meta = gen_chart(args, &song.media, &artist, &title,
+    // a chart-library drop for this song is human-authored text —
+    // CTC-align IT before provider lyrics get a pass (usdb first)
+    let meta = find_import(&args.library, &artist, &title)
+        .and_then(|imp| usdb_aligned_chart(
+            args, &song.media, &artist, &title, &imp, &dest,
+            asr_lang.as_deref(), read_cached_pitch(&ana_path)))
+        .or_else(|| gen_chart(args, &song.media, &artist, &title,
                          &asr_words, &dest, &recs, rec.as_ref(),
                          asr_lang.as_deref(),
-                         read_cached_pitch(&ana_path));
+                         read_cached_pitch(&ana_path)));
     if let Some(m) = &meta {
         // generation provenance for audits/ground-truth test runs
         if let Ok(bytes) = std::fs::read(&ana_path) {
@@ -1261,6 +1308,108 @@ fn aligned_chart(args: &Args, audio16: &[f32], artist: &str,
     }
 }
 
+/// 16k mono for alignment/pitch: the vocal stem when it's fresh for
+/// this media, a raw-mix decode otherwise. A stem older than the media
+/// was split from a previous file — aligning against it would chart
+/// the wrong timeline.
+fn stem_or_media16(media: &Path) -> Option<Vec<f32>> {
+    let voc = media.with_extension("vocals.wav");
+    if fresh_enough(&voc, media) {
+        ff::read_wav_f32(&voc).map(|(s, _, _)| s).ok()
+    } else {
+        ff::decode_f32(media, 16000, 1).ok()
+    }
+}
+
+/// The imported chart's own lyric text as a provider-shaped record —
+/// CTC aligns human-authored words to THIS media's vocal stem.
+fn chart_lyric_record(c: &ups_core::chart::Chart)
+        -> Option<lyrics::LyricRecord> {
+    let track = c.tracks.iter()
+        .max_by_key(|(_, v)| v.len()).map(|(k, _)| k)?;
+    let plain: Vec<String> = c.lines(track).iter()
+        .map(|ln| ln.iter().map(|n| n.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty()).collect();
+    (!plain.is_empty()).then(|| lyrics::LyricRecord {
+        plain,
+        track_name: c.title().to_string(),
+        artist_name: c.artist().to_string(),
+        source: "usdb".into(),
+        ..Default::default()
+    })
+}
+
+/// A chart-library drop matching this song — charts/ (*.upsong) and
+/// chart-library/ (*.txt|.upsong) under the library root. Match is
+/// name-order agnostic ("Title - Artist" drops resolve too).
+fn find_import(library: &Path, artist: &str, title: &str)
+        -> Option<ups_core::chart::Chart> {
+    let norm = |s: &str| s.to_lowercase().chars()
+        .filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (na, nt) = (norm(artist), norm(title));
+    if nt.is_empty() {
+        return None;
+    }
+    for base in [library.join("charts"), library.join("chart-library")] {
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let ext = p.extension().and_then(|x| x.to_str())
+                    .unwrap_or("").to_lowercase();
+                if ext != "upsong" && ext != "txt" {
+                    continue;
+                }
+                let f = norm(p.file_stem()
+                    .and_then(|x| x.to_str()).unwrap_or(""));
+                if !f.contains(&nt) || (!na.is_empty() && !f.contains(&na)) {
+                    continue;
+                }
+                let c = ups_core::chart::load_chart(&p);
+                if chart_lyric_record(&c).is_some() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// USDB-first: CTC-align an imported chart's own lyric text to the
+/// stem — human-authored words + acoustic onsets beats both the raw
+/// import (version mismatch) and a merge-fallback chart. Returns
+/// true when the aligned chart was written to `dest`.
+fn usdb_aligned_chart(args: &Args, media: &Path, artist: &str,
+                      title: &str, chart: &ups_core::chart::Chart,
+                      dest: &Path, lang: Option<&str>,
+                      cached_curve: Option<rmvpe::Curve>)
+                      -> Option<genchart::GenMeta> {
+    let rec = chart_lyric_record(chart)?;
+    let backend = ctcalign::backend_for(&args.models,
+                                        lang.unwrap_or(""))?;
+    let audio16 = stem_or_media16(media)?;
+    let curve = cached_curve.or_else(|| {
+        rmvpe::have_model(&args.models)
+            .then(|| rmvpe::extract_curve(&audio16, &args.models).ok())
+            .flatten()
+    });
+    let mut meta = genchart::GenMeta {
+        lyrics_kind: None, lrc_shift_ms: None, lrc_onset_only: false,
+        lines: 0, interp_lines: 0, asr_lines: 0,
+        words: 0, asr_words: 0, matched: 0, total: 0,
+    };
+    aligned_chart(args, &audio16, artist, title,
+                  &[rec], backend, curve.as_ref(), dest, &mut meta)
+        .then_some(meta)
+}
+
 fn gen_chart(args: &Args, media: &Path, artist: &str, title: &str,
              asr_words: &[asr::AsrWord], dest: &Path,
              recs: &[lyrics::LyricRecord],
@@ -1278,16 +1427,7 @@ fn gen_chart(args: &Args, media: &Path, artist: &str, title: &str,
                                         lang.unwrap_or(""));
     let want_audio = (backend.is_some() && !recs.is_empty())
         || (cached_curve.is_none() && rmvpe::have_model(&args.models));
-    let audio16 = want_audio.then(|| {
-        let voc = media.with_extension("vocals.wav");
-        // a stem older than the media was split from a previous file —
-        // aligning against it would chart the wrong timeline
-        if fresh_enough(&voc, media) {
-            ff::read_wav_f32(&voc).map(|(s, _, _)| s).ok()
-        } else {
-            ff::decode_f32(media, 16000, 1).ok()
-        }
-    }).flatten();
+    let audio16 = want_audio.then(|| stem_or_media16(media)).flatten();
     // RMVPE curve: batch hands us the sidecar-cached curve instead
     let curve = cached_curve.or_else(|| {
         if !rmvpe::have_model(&args.models) {
