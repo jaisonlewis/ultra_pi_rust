@@ -366,7 +366,7 @@ dialog menu { padding: 0; display: flex; justify-content: flex-end;
   border: 1px solid #ffffff14;
   border-radius: var(--radius); padding: 1.5vh 2vw; text-align: center;
   box-shadow: 0 6px 30px #000a; }
-.lyric-line { font-size: 2.6vw; margin: .2vh 0;
+.lyric-line { font-size: 2.2vw; margin: .2vh 0;
   text-shadow: 0 2px 8px #000; font-weight: 700; }
 .lyric-line .syl { --f: 0; --c: #fff;
   background: linear-gradient(90deg,
@@ -374,7 +374,7 @@ dialog menu { padding: 0; display: flex; justify-content: flex-end;
     rgba(255,255,255,.82) calc(var(--f) * 100%));
   -webkit-background-clip: text; background-clip: text;
   color: transparent; }
-.lyric-next { font-size: 1.7vw; margin: .1vh 0 .4vh; font-weight: 600;
+.lyric-next { font-size: 1.5vw; margin: .1vh 0 .4vh; font-weight: 600;
   opacity: .5; text-shadow: 0 1px 6px #000; }
 .score-strip { display: flex; justify-content: center; gap: 2vw;
   font-size: 1.6vw; color: var(--text); margin-top: .5vh; }

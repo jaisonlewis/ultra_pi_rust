@@ -747,8 +747,8 @@ fn play_item(window: &mut Window, fb: &mut [u32], fw: usize, fh: usize,
     let play_start = Instant::now();
     sink.play();
 
-    let lyric_px = (42.0 * s).max(18.0) as u32;
-    let next_px = (26.0 * s).max(12.0) as u32;
+    let lyric_px = (38.0 * s).max(16.0) as u32;
+    let next_px = (24.0 * s).max(11.0) as u32;
     let hud_px = (22.0 * s).max(10.0) as u32;
     let score_px = (44.0 * s) as u32;
     let singer_px = (20.0 * s).max(10.0) as u32;
@@ -1043,42 +1043,56 @@ fn play_item(window: &mut Window, fb: &mut [u32], fw: usize, fh: usize,
                 );
             }
             let tb = text_b.as_mut().unwrap_or(t);
+            // shrink-to-fit: a long line drops in size instead of
+            // clipping past the card edge (floor keeps it legible)
+            let fit = |tb: &mut Text, txt: &str, px: u32| -> u32 {
+                let max_w = (fw as f64 * 0.86) as usize;
+                let w = tb.width(txt, px);
+                if w > max_w && w > 0 {
+                    ((px as u64 * max_w as u64 / w as u64) as u32)
+                        .max(px * 3 / 5)
+                } else {
+                    px
+                }
+            };
             for (row, (ti, p)) in curs.iter().enumerate() {
                 let ly = lh_y + row as i32 * row_h;
+                let px = fit(tb, &p.text, lyric_px);
                 let wipe_col =
                     if duet { track_skin(*ti, true).0 } else { TRACK_P1 };
                 let mut cx =
-                    (fw as i32 - tb.width(&p.text, lyric_px) as i32) / 2;
-                let o = ((lyric_px as f64) / 26.0).ceil().max(1.0) as i32;
+                    (fw as i32 - tb.width(&p.text, px) as i32) / 2;
+                let o = ((px as f64) / 26.0).ceil().max(1.0) as i32;
                 for syl in &p.syls {
                     let s_ms = gap_ms + syl.s as f64 * beat_ms;
                     let e_ms = gap_ms + syl.e as f64 * beat_ms;
                     let f = ((pos_draw - s_ms)
                         / (e_ms - s_ms).max(1.0))
                     .clamp(0.0, 1.0);
-                    let sw = tb.width(&syl.t, lyric_px) as i32;
+                    let sw = tb.width(&syl.t, px) as i32;
                     tb.draw_outline(fb, fw, fh, &syl.t, cx, ly,
-                                    lyric_px, 0x05070d, o);
+                                    px, 0x05070d, o);
                     tb.draw_clip(fb, fw, fh, &syl.t, cx, ly,
-                                 lyric_px, 0xd1d1d1, i32::MAX);
+                                 px, 0xd1d1d1, i32::MAX);
                     if f > 0.0 {
                         let wipe = cx + (f * sw as f64) as i32;
                         tb.draw_clip(fb, fw, fh, &syl.t, cx, ly,
-                                     lyric_px, wipe_col, wipe);
+                                     px, wipe_col, wipe);
                     }
                     cx += sw;
                     if syl.wb {
-                        cx += tb.width(" ", lyric_px) as i32;
+                        cx += tb.width(" ", px) as i32;
                     }
                 }
             }
             if let Some(p) = next {
-                let w = tb.width(&p.text, next_px) as i32;
+                let npx = fit(tb, &p.text, next_px);
+                let w = tb.width(&p.text, npx) as i32;
                 let nx = (fw as i32 - w) / 2;
-                let o = ((next_px as f64) / 26.0).ceil().max(1.0) as i32;
-                tb.draw_outline(fb, fw, fh, &p.text, nx, ny, next_px,
+                let o = ((npx as f64) / 26.0).ceil().max(1.0) as i32;
+                tb.draw_outline(fb, fw, fh, &p.text, nx, ny, npx,
                                 0x05070d, o);
-                tb.draw(fb, fw, fh, &p.text, nx, ny, next_px,
+                tb.draw(fb, fw, fh, &p.text, nx, ny, npx,
                         render::TEXT_DIM);
             }
             // eased score digits — the display value chases the real
