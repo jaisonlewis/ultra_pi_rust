@@ -928,6 +928,17 @@ impl eframe::App for PrepApp {
                         });
                     });
 
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(
+                    "tip: a free usdb.animux.de login gets you \
+                     human-timed chart text for most songs — save it \
+                     in <library>/usdb.yaml ({ user:, pass: }) and \
+                     prep downloads it automatically").weak())
+                    .on_hover_text(
+                        "chart text is aligned to YOUR media — the \
+                         chart's own studio-MP3 timing is never \
+                         trusted. Sign up free at usdb.animux.de");
+
                     });
             });
 

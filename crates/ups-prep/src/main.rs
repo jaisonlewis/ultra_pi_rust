@@ -24,6 +24,7 @@ mod models;
 mod onset;
 mod rmvpe;
 mod separate;
+mod usdb;
 mod wordmap;
 
 use anyhow::{bail, Context, Result};
@@ -762,8 +763,14 @@ fn prep(args: &Args) -> Result<()> {
     } else {
         let dest = stem_path("upsong");
         // a chart-library drop for this song is human-authored text —
-        // align IT before provider lyrics get a pass
+        // align IT before provider lyrics get a pass. No local drop?
+        // check if USDB already has this song charted and fetch it
+        // (needs a free usdb.animux.de login — usdb.yaml / env)
         let done = find_import(&args.library, &artist, &title)
+            .or_else(|| usdb::fetch_drop(&args.library, &artist, &title)
+                .inspect(|p| say!("usdb drop: {}", p.display()))
+                .and_then(|_| find_import(&args.library, &artist,
+                                          &title)))
             .is_some_and(|imp| {
                 stage("aligning imported chart (ctc)");
                 usdb_aligned_chart(&args, &media, &artist, &title, &imp,
@@ -1114,8 +1121,11 @@ fn batch_one(args: &Args, song: &ups_core::catalog::Song) -> Result<bool> {
     }
 
     // a chart-library drop for this song is human-authored text —
-    // CTC-align IT before provider lyrics get a pass (usdb first)
+    // CTC-align IT before provider lyrics get a pass (usdb first).
+    // No local drop? check if USDB already has this song charted.
     let meta = find_import(&args.library, &artist, &title)
+        .or_else(|| usdb::fetch_drop(&args.library, &artist, &title)
+            .and_then(|_| find_import(&args.library, &artist, &title)))
         .and_then(|imp| usdb_aligned_chart(
             args, &song.media, &artist, &title, &imp, &dest,
             asr_lang.as_deref(), read_cached_pitch(&ana_path)))
