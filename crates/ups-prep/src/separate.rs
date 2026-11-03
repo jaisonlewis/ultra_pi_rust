@@ -5,8 +5,8 @@
 use anyhow::{bail, Context, Result};
 use rustfft::{num_complex::Complex, Fft};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
 use crate::ff;
 
@@ -76,6 +76,81 @@ pub fn separate_stems(media: &Path, models: &Path)
     let _ = std::fs::remove_file(&voc_wav);
     let _ = std::fs::remove_file(&acc_wav);
     Ok((ff::deinterleave(&voc_i, vc), ff::deinterleave(&acc_i, ac)))
+}
+
+/// Locate a demucs entry point — a `demucs` binary under
+/// `<models>/bin`/PATH, else `python -m demucs` (it ships as a pip
+/// package, not a sherpa-style ONNX binary). Probed once per process.
+fn demucs_cmd(models: &Path) -> Option<&'static (PathBuf, Vec<String>)> {
+    static DEMUCS: OnceLock<Option<(PathBuf, Vec<String>)>> =
+        OnceLock::new();
+    DEMUCS.get_or_init(|| {
+        let exe = if cfg!(windows) { "demucs.exe" } else { "demucs" };
+        if let Some(b) = crate::models::find_bin(models, exe) {
+            return Some((b, Vec::new()));
+        }
+        for py in ["python", "python3"] {
+            let ok = Command::new(py)
+                .args(["-c", "import demucs"])
+                .stdout(Stdio::null()).stderr(Stdio::null())
+                .status().is_ok_and(|s| s.success());
+            if ok {
+                return Some((PathBuf::from(py),
+                    ["-m", "demucs"].iter()
+                        .map(|s| s.to_string()).collect()));
+            }
+        }
+        None
+    }).as_ref()
+}
+
+/// True when demucs is installed — the spleeter fallback needs it.
+pub fn have_demucs(models: &Path) -> bool {
+    demucs_cmd(models).is_some()
+}
+
+/// htdemucs two-stem separation → (vocals, accompaniment) at 44.1k.
+/// The rescue path: spleeter's int8 pair drops the lead vocal on some
+/// mixes (stem transcribes to near-zero words while the mix still has
+/// it); demucs's torch model recovers those. `-d cuda` first, cpu
+/// retry — slow, but a rescued stem beats a dead one.
+pub fn separate_demucs(media: &Path, models: &Path)
+                       -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    let (bin, lead) = demucs_cmd(models)
+        .context("demucs not found — pip install demucs")?;
+    let tmp = std::env::temp_dir()
+        .join(format!("ups-demucs-{}", std::process::id()));
+    let mut argv: Vec<String> = lead.clone();
+    argv.extend(["-n", "htdemucs", "--two-stems=vocals", "-d", "cuda",
+                 "-o"].iter().map(|s| s.to_string()));
+    argv.push(tmp.to_string_lossy().into_owned());
+    argv.push(media.to_string_lossy().into_owned());
+    let mut st = Command::new(bin).args(&argv).status()
+        .context("run demucs")?;
+    if !st.success() {
+        let i = argv.iter().position(|a| a == "cuda")
+            .context("device flag")?;
+        argv[i] = "cpu".into();
+        st = Command::new(bin).args(&argv).status()
+            .context("run demucs (cpu)")?;
+    }
+    if !st.success() {
+        bail!("demucs failed");
+    }
+    // <tmp>/htdemucs/<track>/{vocals,no_vocals}.wav
+    let base = tmp.join("htdemucs");
+    let dir = std::fs::read_dir(&base).context("demucs output dir")?
+        .flatten().next().map(|e| e.path())
+        .context("demucs produced no track dir")?;
+    let voc = dir.join("vocals.wav");
+    let acc = dir.join("no_vocals.wav");
+    if !voc.is_file() || !acc.is_file() {
+        bail!("demucs wrote no stems");
+    }
+    let (vi, _, vc) = ff::read_wav_f32(&voc)?;
+    let (ai, _, ac) = ff::read_wav_f32(&acc)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok((ff::deinterleave(&vi, vc), ff::deinterleave(&ai, ac)))
 }
 
 /// accompaniment + rescued low end + a faint guide vocal — port of

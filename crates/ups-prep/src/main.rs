@@ -628,7 +628,19 @@ fn prep(args: &Args) -> Result<()> {
         let voc = stem_path("vocals.wav");
         if !fresh_enough(&inst, &media) || !fresh_enough(&voc, &media) {
             stage("separating vocals");
-            match separate::separate_stems(&media, &args.models) {
+            // spleeter int8 first; when it fails outright, demucs is
+            // the same rescue path used for its dead stems
+            let stems = separate::separate_stems(&media, &args.models)
+                .or_else(|e| {
+                    say!("separation failed: {e}");
+                    if separate::have_demucs(&args.models) {
+                        stage("separating vocals (demucs)");
+                        separate::separate_demucs(&media, &args.models)
+                    } else {
+                        Err(e)
+                    }
+                });
+            match stems {
                 Ok((vocals, accomp)) => {
                     stage("building karaoke track");
                     let mix = separate::karaoke_mix(
@@ -667,6 +679,20 @@ fn prep(args: &Args) -> Result<()> {
                 asr_words = o.words;
             }
             Err(e) => say!("asr failed: {e}"),
+        }
+    }
+
+    // dead-stem gate — when neither stem nor mix produced a usable
+    // transcript, check whether the stem itself is silent (spleeter
+    // int8 drops the lead on some mixes); htdemucs rescues it and a
+    // fresh stem feeds both lyric matching and CTC alignment
+    let mut stem_rescued = false;
+    if asr_words.len() < 20 {
+        if let Some(o) = maybe_rescue_stem(&args, &media) {
+            stem_rescued = true;
+            asr_lang = o.lang;
+            asr_engine = o.engine;
+            asr_words = o.words;
         }
     }
 
@@ -734,8 +760,24 @@ fn prep(args: &Args) -> Result<()> {
         let dest = stem_path("upsong");
         // the import's own lyric text is human-authored — CTC-aligning
         // IT to the stem beats chroma-warping the whole beat grid
-        if usdb_aligned_chart(&args, &media, &artist, &title, &chart,
-                              &dest, asr_lang.as_deref(), None).is_some() {
+        let aligned = usdb_aligned_chart(&args, &media, &artist, &title,
+                                         &chart, &dest,
+                                         asr_lang.as_deref(), None)
+            .or_else(|| {
+                // dead stem first — it silences the aligner; then the
+                // charter's own video when the drop names one
+                if stem_rescued { return None; }
+                let o = maybe_rescue_stem(&args, &media);
+                if o.is_none() { return None; }
+                stem_rescued = true;
+                usdb_aligned_chart(&args, &media, &artist, &title,
+                                   &chart, &dest,
+                                   asr_lang.as_deref(), None)
+            })
+            .or_else(|| usdb_video_retry(&args, &media, chart_path,
+                                       &chart, &artist, &title, &dest,
+                                       asr_lang.as_deref()));
+        if aligned.is_some() {
             // done — measured onsets, same words
         } else if (chart.bpm() - 15000.0).abs() > 1.0 {
             stage("aligning chart to media");
@@ -766,21 +808,54 @@ fn prep(args: &Args) -> Result<()> {
         // align IT before provider lyrics get a pass. No local drop?
         // check if USDB already has this song charted and fetch it
         // (needs a free usdb.animux.de login — usdb.yaml / env)
-        let done = find_import(&args.library, &artist, &title)
+        let done = find_import_path(&args.library, &artist, &title)
             .or_else(|| usdb::fetch_drop(&args.library, &artist, &title)
                 .inspect(|p| say!("usdb drop: {}", p.display()))
-                .and_then(|_| find_import(&args.library, &artist,
-                                          &title)))
-            .is_some_and(|imp| {
+                .and_then(|_| find_import_path(&args.library, &artist,
+                                              &title)))
+            .is_some_and(|(imp_path, imp)| {
                 stage("aligning imported chart (ctc)");
-                usdb_aligned_chart(&args, &media, &artist, &title, &imp,
-                                   &dest, asr_lang.as_deref(), None)
-                .is_some()
+                if usdb_aligned_chart(&args, &media, &artist, &title,
+                                      &imp, &dest,
+                                      asr_lang.as_deref(), None)
+                    .is_some() {
+                    return true;
+                }
+                // won't lock: a dead stem silences the aligner even
+                // when the text is right — demucs rescue, retry once
+                if !stem_rescued {
+                    if maybe_rescue_stem(&args, &media).is_some() {
+                        stem_rescued = true;
+                        if usdb_aligned_chart(&args, &media, &artist,
+                                              &title, &imp, &dest,
+                                              asr_lang.as_deref(),
+                                              None).is_some() {
+                            return true;
+                        }
+                    }
+                }
+                // still won't lock: the drop was timed for another
+                // video — pull the charter's own (#VIDEO: header)
+                usdb_video_retry(&args, &media, &imp_path, &imp,
+                                 &artist, &title, &dest,
+                                 asr_lang.as_deref()).is_some()
             });
         if !done {
-            gen_chart(&args, &media, &artist, &title, &asr_words,
-                      &dest, &recs, rec.as_ref(),
-                      asr_lang.as_deref(), None);
+            let made = gen_chart(&args, &media, &artist, &title,
+                                 &asr_words, &dest, &recs, rec.as_ref(),
+                                 asr_lang.as_deref(), None);
+            if made.is_none() && !stem_rescued {
+                // same dead-stem rescue — the aligner may have failed
+                // on silence even with provider lyrics
+                if let Some(o) = maybe_rescue_stem(&args, &media) {
+                    asr_lang = o.lang;
+                    asr_engine = o.engine;
+                    asr_words = o.words;
+                    gen_chart(&args, &media, &artist, &title,
+                              &asr_words, &dest, &recs, rec.as_ref(),
+                              asr_lang.as_deref(), None);
+                }
+            }
         }
     }
 
@@ -960,7 +1035,10 @@ fn run_batch(args: &Args) -> Result<()> {
                 if usdb_aligned_chart(
                         args, &song.media, &song.artist, &song.title,
                         &c, cp, lang.as_deref(),
-                        read_cached_pitch(&ana)).is_some() {
+                        read_cached_pitch(&ana)).is_some()
+                    || usdb_video_retry(
+                        args, &song.media, cp, &c, &song.artist,
+                        &song.title, cp, lang.as_deref()).is_some() {
                     redone += 1;
                 } else {
                     skipped += 1;
@@ -1123,12 +1201,24 @@ fn batch_one(args: &Args, song: &ups_core::catalog::Song) -> Result<bool> {
     // a chart-library drop for this song is human-authored text —
     // CTC-align IT before provider lyrics get a pass (usdb first).
     // No local drop? check if USDB already has this song charted.
-    let meta = find_import(&args.library, &artist, &title)
+    let meta = find_import_path(&args.library, &artist, &title)
         .or_else(|| usdb::fetch_drop(&args.library, &artist, &title)
-            .and_then(|_| find_import(&args.library, &artist, &title)))
-        .and_then(|imp| usdb_aligned_chart(
+            .and_then(|_| find_import_path(&args.library, &artist,
+                                           &title)))
+        .and_then(|(ip, imp)| usdb_aligned_chart(
             args, &song.media, &artist, &title, &imp, &dest,
-            asr_lang.as_deref(), read_cached_pitch(&ana_path)))
+            asr_lang.as_deref(), read_cached_pitch(&ana_path))
+            .or_else(|| {
+                // alignment can fail on a dead stem — demucs rescue,
+                // one retry, then the charter's own video
+                maybe_rescue_stem(args, &song.media)?;
+                usdb_aligned_chart(
+                    args, &song.media, &artist, &title, &imp, &dest,
+                    asr_lang.as_deref(), read_cached_pitch(&ana_path))
+            })
+            .or_else(|| usdb_video_retry(
+                args, &song.media, &ip, &imp, &artist, &title, &dest,
+                asr_lang.as_deref())))
         .or_else(|| gen_chart(args, &song.media, &artist, &title,
                          &asr_words, &dest, &recs, rec.as_ref(),
                          asr_lang.as_deref(),
@@ -1283,19 +1373,25 @@ fn aligned_chart(args: &Args, audio16: &[f32], artist: &str,
         let frac = heard as f32 / n_words as f32;
         say!("  align[{}]: {} lines/{} words, heard {:.0}%",
                  r.source, lines.len(), n_words, frac * 100.0);
-        if best.as_ref().is_none_or(|b| frac > b.0) {
+        // >=35% heard is a solid lock. Human-authored text (usdb
+        // drops, licensed caption tracks) can pass lower — murky
+        // vocals dent word confidence while a correct text still
+        // anchors in order across the song's lines.
+        let accept = frac >= 0.35
+            || (matches!(r.source.as_str(), "usdb" | "yt-captions")
+                && frac >= 0.20 && anchors_consistent(&w));
+        if accept && best.as_ref().is_none_or(|b| frac > b.0) {
             best = Some((frac, w, lines, r));
         }
         if frac >= 0.80 {
             break;
         }
     }
-    let Some((frac, words, lines, r)) = best else { return false };
-    if frac < 0.35 {
-        say!("align: best record only {:.0}% heard — wrong version? \
-                   falling back to asr matching", frac * 100.0);
+    let Some((frac, words, lines, r)) = best else {
+        say!("align: no candidate locked — wrong version? \
+                   falling back to asr matching");
         return false;
-    }
+    };
     let onsets = onset::strength(audio16);
     let source = serde_json::json!({
         "type": "generated",
@@ -1359,9 +1455,11 @@ fn chart_lyric_record(c: &ups_core::chart::Chart)
 
 /// A chart-library drop matching this song — charts/ (*.upsong) and
 /// chart-library/ (*.txt|.upsong) under the library root. Match is
-/// name-order agnostic ("Title - Artist" drops resolve too).
-fn find_import(library: &Path, artist: &str, title: &str)
-        -> Option<ups_core::chart::Chart> {
+/// name-order agnostic ("Title - Artist" drops resolve too). Returns
+/// the drop's path with it — the `#VIDEO:` header inside points at
+/// the video the chart was timed for.
+fn find_import_path(library: &Path, artist: &str, title: &str)
+        -> Option<(PathBuf, ups_core::chart::Chart)> {
     let norm = |s: &str| s.to_lowercase().chars()
         .filter(|c| c.is_alphanumeric()).collect::<String>();
     let (na, nt) = (norm(artist), norm(title));
@@ -1390,7 +1488,7 @@ fn find_import(library: &Path, artist: &str, title: &str)
                 }
                 let c = ups_core::chart::load_chart(&p);
                 if chart_lyric_record(&c).is_some() {
-                    return Some(c);
+                    return Some((p.clone(), c));
                 }
             }
         }
@@ -1522,4 +1620,168 @@ fn gen_chart(args: &Args, media: &Path, artist: &str, title: &str,
             None
         }
     }
+}
+
+/// Weak-anchor test for low-confidence human text: >=50% of lines
+/// must carry a confident word and anchor start times must not
+/// regress (2s tolerance — a repeated hook isn't out of order).
+fn anchors_consistent(w: &[ctcalign::AlignedWord]) -> bool {
+    let n_lines = w.iter().map(|x| x.line).max()
+        .map_or(0, |m| m + 1);
+    let mut covered = std::collections::HashSet::new();
+    let mut last = f64::MIN;
+    for x in w.iter().filter(|x| x.conf >= ctcalign::MIN_WORD_CONF) {
+        covered.insert(x.line);
+        if x.start_ms < last - 2000.0 {
+            return false;
+        }
+        last = last.max(x.start_ms);
+    }
+    covered.len() as f32 >= 0.5 * n_lines.max(1) as f32
+}
+
+/// htdemucs re-separation in place — rebuilds <stem>.inst.mp4 and
+/// <stem>.vocals.wav from a fresh separation of `media`. The rescue
+/// path for spleeter's dead stems.
+fn reseparate_demucs(args: &Args, media: &Path) -> bool {
+    let voc = media.with_extension("vocals.wav");
+    let inst = media.with_extension("inst.mp4");
+    let Ok((vocals, accomp)) = separate::separate_demucs(media,
+                                                       &args.models)
+    else {
+        return false;
+    };
+    let mix = separate::karaoke_mix(&vocals, &accomp, args.guide, 150.0);
+    if ff::karaoke_mp4(media, &mix, &inst, args.hevc).is_err() {
+        return false;
+    }
+    let Ok(mono) = separate::mono16(&vocals) else { return false };
+    if ff::write_wav(&voc, &mono, 16000, 1).is_err() {
+        return false;
+    }
+    let _ = ff::normalize(&inst);
+    true
+}
+
+/// Dead-stem probe + htdemucs rescue. A vocal stem that transcribes
+/// to <12 words on its own while the mix carried the transcript means
+/// the separator ate the lead — CTC aligns against the stem too, so
+/// every downstream stage inherits the silence. Rebuilds the stem and
+/// re-transcribes; returns the fresh transcript when it worked.
+fn maybe_rescue_stem(args: &Args, media: &Path) -> Option<asr::AsrOut> {
+    let voc = media.with_extension("vocals.wav");
+    if args.no_separate || !separate::have_demucs(&args.models) {
+        return None;
+    }
+    // no stem file at all: separation failed earlier — same rescue,
+    // no probe needed. A present stem gets the thin-transcript check.
+    if voc.is_file() {
+        let stem_words = asr::transcribe(&voc, &args.models)
+            .map(|w| w.len()).unwrap_or(0);
+        if stem_words >= 12 {
+            return None;    // stem is healthy — the problem is elsewhere
+        }
+    }
+    stage("vocal stem looks dead — re-separating (demucs)");
+    if !reseparate_demucs(args, media) {
+        say!("demucs rescue failed");
+        return None;
+    }
+    match asr::transcribe_media(media, Some(&voc), &args.models) {
+        Ok(o) => {
+            say!("rescued stem: {} asr words", o.words.len());
+            Some(o)
+        }
+        Err(e) => {
+            say!("re-transcribe failed: {e}");
+            None
+        }
+    }
+}
+
+/// `#VIDEO:v=<ytid>,a=<ytid>` in a USDB drop header — the youtube
+/// video/audio the chart was actually timed for.
+fn chart_video_id(path: &Path) -> Option<String> {
+    let txt = std::fs::read_to_string(path).ok()?;
+    for line in txt.lines() {
+        let Some(rest) = line.strip_prefix("#VIDEO:") else { continue };
+        for kv in rest.split(',') {
+            let mut it = kv.splitn(2, '=');
+            if !matches!(it.next().map(str::trim), Some("v") | Some("a")) {
+                continue;
+            }
+            let v = it.next().unwrap_or("").trim();
+            if v.len() >= 11 {
+                return Some(v.chars().take(11).collect());
+            }
+        }
+    }
+    None
+}
+
+/// The drop exists but its text won't lock to our media — the chart
+/// was almost always timed for a different youtube video. Fetch the
+/// charter's own video (`#VIDEO:` header), separate it, and align
+/// against THAT audio; on success swap media + stems to match.
+fn usdb_video_retry(args: &Args, media: &Path, drop: &Path,
+                    chart: &ups_core::chart::Chart, artist: &str,
+                    title: &str, dest: &Path, lang: Option<&str>)
+                    -> Option<genchart::GenMeta> {
+    let id = chart_video_id(drop)?;
+    if media.file_stem().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("yt-")) == Some(id.as_str()) {
+        return None;    // already the charter's video
+    }
+    stage(&format!("usdb video retry (yt-{id})"));
+    let dl = std::env::temp_dir()
+        .join(format!("ups-uvid-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dl);
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    let out = ytdlp(args, &[
+        "-f".into(), "best[ext=mp4]/best".into(), "-o".into(),
+        dl.join("yt-%(id)s.%(ext)s").to_string_lossy().into_owned(),
+    ], &url).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let alt = std::fs::read_dir(&dl).ok()?.flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_stem().and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("yt-"))
+            && matches!(p.extension().and_then(|x| x.to_str()),
+                        Some("mp4") | Some("webm") | Some("mkv")))?;
+    let (vocals, accomp) = separate::separate_demucs(&alt, &args.models)
+        .or_else(|_| separate::separate_stems(&alt, &args.models))
+        .ok()?;
+    let audio16 = separate::mono16(&vocals).ok()?;
+    let backend = ctcalign::backend_for(&args.models,
+                                        lang.unwrap_or(""))?;
+    let rec = chart_lyric_record(chart)?;
+    let curve = rmvpe::have_model(&args.models)
+        .then(|| rmvpe::extract_curve(&audio16, &args.models).ok())
+        .flatten();
+    let mut meta = genchart::GenMeta {
+        lyrics_kind: None, lrc_shift_ms: None, lrc_onset_only: false,
+        lines: 0, interp_lines: 0, asr_lines: 0,
+        words: 0, asr_words: 0, matched: 0, total: 0,
+    };
+    if !aligned_chart(args, &audio16, artist, title, &[rec], backend,
+                      curve.as_ref(), dest, &mut meta) {
+        let _ = std::fs::remove_dir_all(&dl);
+        return None;
+    }
+    // locked — adopt the charter's video and rebuild derived media
+    let stem_path = |ext: &str| media.with_extension(ext);
+    if std::fs::copy(&alt, media).is_err() {
+        let _ = std::fs::remove_dir_all(&dl);
+        return None;
+    }
+    let mix = separate::karaoke_mix(&vocals, &accomp, args.guide, 150.0);
+    let _ = ff::karaoke_mp4(media, &mix, &stem_path("inst.mp4"),
+                            args.hevc);
+    let _ = ff::write_wav(&stem_path("vocals.wav"), &audio16, 16000, 1);
+    let _ = ff::normalize(&stem_path("inst.mp4"));
+    say!("swapped media to the usdb-referenced video yt-{id}");
+    let _ = std::fs::remove_dir_all(&dl);
+    Some(meta)
 }
