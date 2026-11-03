@@ -64,8 +64,13 @@ pitch detection math, manifest + folder library discovery, audit —
   when you supply one, or *generated from scratch* by **CTC forced
   alignment** (the lyric text is Viterbi-aligned against the vocal
   stem's acoustic-model posteriors — no dependence on how badly ASR
-  would transcribe singing) plus RMVPE pitch. Straight into a stick
-  folder the player scans.
+  would transcribe singing) plus RMVPE pitch. Self-healing: Spleeter
+  failures and "dead" stems (separation ate the lead vocal) are
+  rescued by htdemucs automatically; a USDB drop is fetched for every
+  song (animux → usdb.eu), and when the imported chart won't lock to
+  your video, the charter's own `#VIDEO:` YouTube ref is downloaded
+  and tried before giving up. Straight into a stick folder the
+  player scans.
 
 Not yet: duet per-mic routing, autosync (station charts are
 GAP-corrected so plain GAP works).
@@ -90,6 +95,19 @@ ups-prep batch --library <root>   re-chart a whole library: walks
   --shard N --shards M partitions the library for parallel workers.
   Fetched lyric records cache to <stem>.lyrics.json so re-runs skip
   the provider HTTP fan-out.
+```
+
+USDB is consulted automatically on every prep — a matching drop in
+`charts/`/`chart-library/` is used first, then fetched from
+usdb.animux.de (creds `UPS_USDB_USER`/`UPS_USDB_PASS` or a usdb yaml
+block) with usdb.eu as the second backend (`UPS_USDB_EU_USER`/
+`UPS_USDB_EU_PASS` or `eu_user:`/`eu_pass:`). Downloaded drops are
+header-validated against the requested artist/title, and their
+`#VIDEO:` header powers the version-mismatch retry.
+
+```
+ups-prep models [--models ./models]   # ~900 MB total
+# or the "Download models" button in the GUI
 
 ups-prep --gui                    native window form (song URL/file,
                                   library + models pickers, batch
@@ -110,7 +128,9 @@ pipeline writes, so folders are portable between prep stations.
 
 External tools (all cross-platform): `ffmpeg`, `ffprobe`, `yt-dlp`.
 The ML stages use external sherpa-onnx binaries plus ONNX models —
-no Python or ML-framework installs:
+no Python or ML-framework installs required (the optional htdemucs
+rescue path uses `python -m demucs` when a Python install is around,
+and is skipped silently when it isn't):
 
 The easiest way to get them is built in — downloads + unpacks
 everything, platform-aware, idempotent, resumable by re-running:
@@ -165,9 +185,12 @@ emit *native* per-token frame times (real word onsets), while sherpa's
 stock Whisper ONNX exports only give segment-level times. Parakeet
 runs ~4× faster than faster-whisper turbo on CPU and anchors lyrics
 frame-exactly. If the vocal stem won't transcribe (int8 spleeter
-artifacts), the raw media audio is tried automatically. The Python
-prep station uses faster-whisper `large-v3-turbo`; both are fine —
-charts are interchangeable either way.
+artifacts), the raw media audio is tried automatically — and when
+even that transcript is thin, the stem itself is rebuilt with
+htdemucs (`python -m demucs`, cuda → cpu) before the pipeline gives
+up on alignment. The Python prep station uses faster-whisper
+`large-v3-turbo`; both are fine — charts are interchangeable either
+way.
 
 Chart generation (`genchart.rs` + `ctcalign.rs`; `genchart.py` +
 `ctcalign.py` on the Python side — one algorithm, two ports): every
@@ -185,6 +208,11 @@ accepting their score. Everything bakes to absolute media
 milliseconds (`BPM=15000`), so generated charts need no runtime warp.
 The older ASR text-matching generator remains as the no-models
 fallback; aligned charts carry `lyrics: "ctc-<backend>"` provenance.
+Trusted text (USDB drops, YouTube caption tracks) also passes on
+**weak anchors** — ≥20 % heard with ≥50 % of lyric lines carrying
+monotonic anchor words — because a verified-correct transcript on
+murky vocals scores low word-by-word yet still locks across the
+song; version-mismatched pairs still get rejected honestly.
 
 Without the models the pipeline still runs — media, artwork, analysis,
 imported-chart alignment — just no `.inst.mp4`, no vocal stem, and no
