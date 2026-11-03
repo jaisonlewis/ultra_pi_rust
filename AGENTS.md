@@ -23,6 +23,25 @@
 - fail2ban bans aggressive key sweeps — if ssh suddenly refuses at TCP
   level, `sudo fail2ban-client unban --all` on the Pi console.
 
+## usdb.rs
+
+- `fetch_drop` chains **animux → usdb.eu**: animux needs
+  `UPS_USDB_USER`/`UPS_USDB_PASS` (`usdb:` block `user:`/`pass:`);
+  eu needs `UPS_USDB_EU_USER`/`UPS_USDB_EU_PASS` (`eu_user:`/`eu_pass:`
+  in the same block). Both also read `<library>/usdb.yaml` and
+  `data/config.yaml` (exe-dir, then cwd).
+- eu protocol: POST `/signin` (`actie=inloggen`), POST `/search`
+  (`actie=zoek`, XHR) → the autocomplete id is an **asset** id — the
+  real song id comes from the song page's `/download/N` link — then
+  POST `/download` with `archief=["id"]` cookie, ~22s wait, GET the
+  same URL → zip of `<sid>/*.txt`.
+- `hdr_ok` validates `#ARTIST`/`#TITLE` on every download (both
+  backends) — a search hit can resolve to the wrong chart.
+- `usdb.eu` returns Varnish 503 during outages — `eu_session` fails
+  and the fetch falls through cleanly.
+- Live test: `cargo test -p ups-prep eu_roundtrip -- --ignored`
+  (needs env creds + the site up).
+
 ## ups-prep self-healing
 
 - Separation: spleeter int8 first, **htdemucs** (`python -m demucs` or a
