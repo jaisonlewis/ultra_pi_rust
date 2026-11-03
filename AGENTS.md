@@ -23,6 +23,23 @@
 - fail2ban bans aggressive key sweeps — if ssh suddenly refuses at TCP
   level, `sudo fail2ban-client unban --all` on the Pi console.
 
+## ups-prep self-healing
+
+- Separation: spleeter int8 first, **htdemucs** (`python -m demucs` or a
+  `demucs` binary, probed once per process) is the automatic fallback —
+  fires when spleeter fails outright, and again post-ASR/alignment when
+  a present stem transcribes to <12 words (the dead-stem signature).
+  cuda first, cpu retry — cpu htdemucs is slow.
+- USDB drops that won't align trigger `usdb_video_retry`: the drop's
+  `#VIDEO:v=`/`a=` header is fetched, demucs-separated, re-aligned;
+  on lock the media is overwritten with the charter's video.
+- CTC acceptance: >=35% heard normally; `usdb`/`yt-captions` sources
+  pass at >=20% when >=50% of lines carry monotonic anchors
+  (`anchors_consistent`).
+- All of it is wired into `prep()`, `--chart` imports, `batch_one`,
+  and `run_batch`'s imported-chart branch. `--no-separate` disables
+  the stem rescue.
+
 ## House rules
 
 - No attribution trailers (`Co-Authored-By`, `Generated with`) in commits.
