@@ -362,7 +362,10 @@ impl State {
             play_at: Mutex::new(BTreeMap::new()),
             sync_offsets: Mutex::new(BTreeMap::new()),
             sync_offset_charts: Mutex::new(BTreeMap::new()),
-            autosync_mic: Mutex::new(true),
+            // mic autosync is off by default — a bad lock persists a
+            // huge sync_offset per entry and poisons every replay
+            // (All Out of Love learned -135s from a repeated chorus)
+            autosync_mic: Mutex::new(false),
             output_target: Mutex::new(None),
             mic_delay_ms: Mutex::new(40.0),
             display_delay_ms: Mutex::new(0.0),
