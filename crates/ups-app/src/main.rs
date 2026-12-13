@@ -153,24 +153,38 @@ fn main() {
     ));
     let saved_music_volume = *st.music_volume.lock().unwrap();
     // restore the host's saved audio output (sink_name survives
-    // restarts where wpctl ids don't)
+    // restarts where wpctl ids don't); when nothing usable is saved,
+    // fall back to the house default — HDMI when present — so a
+    // drifted PipeWire default can't leave the room silent
+    let mut routed = false;
     if let Some(saved) = st.output_target.lock().unwrap().clone() {
         if audio::available() {
             if let Ok(v) =
                 serde_json::from_str::<serde_json::Value>(&saved)
             {
-                if let Some(n) = v["sink_name"].as_str() {
-                    let _ = audio::select_output(
+                let r = if let Some(n) = v["sink_name"].as_str() {
+                    audio::select_output(
                         "sink_name",
                         &serde_json::json!(n),
-                    );
+                    )
                 } else if let Some(c) = v["card"].as_i64() {
-                    let _ = audio::select_output(
+                    audio::select_output(
                         "card",
                         &serde_json::json!(c),
-                    );
-                }
+                    )
+                } else {
+                    serde_json::json!({"ok": false})
+                };
+                routed = r["ok"].as_bool().unwrap_or(false);
             }
+        }
+    }
+    if !routed && audio::available() {
+        if let Some(node) = audio::preferred_sink() {
+            let _ = audio::select_output(
+                "sink_name",
+                &serde_json::json!(node),
+            );
         }
     }
 

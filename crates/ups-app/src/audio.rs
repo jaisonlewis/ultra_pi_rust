@@ -193,6 +193,33 @@ fn alsa_card_for(dev_id: i64) -> Option<i64> {
         .and_then(|s| s.parse().ok())
 }
 
+/// House default sink as a stable node.name — HDMI when present,
+/// else the first real sink. Dummy/null nodes never qualify. Used at
+/// boot when no host choice is persisted; a host override via
+/// /api/audio/output always wins after that.
+pub fn preferred_sink() -> Option<String> {
+    let sinks = sinks();
+    let real: Vec<&Value> = sinks
+        .iter()
+        .filter(|s| {
+            let node = s["node"].as_str().unwrap_or("");
+            !node.contains("null") && !node.contains("dummy")
+        })
+        .collect();
+    real.iter()
+        .find(|s| {
+            s["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("hdmi")
+        })
+        .or_else(|| real.first())
+        .and_then(|s| s["node"].as_str())
+        .filter(|n| !n.is_empty())
+        .map(|n| n.to_string())
+}
+
 /// Selectable outputs for the host audio panel: live sinks + cards
 /// whose profile needs enabling first.
 pub fn playback_targets() -> Vec<Value> {
