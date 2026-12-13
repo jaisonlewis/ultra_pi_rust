@@ -426,7 +426,11 @@ async fn api_search(AxState(app): AxState<Arc<App>>,
                 || e.title.to_lowercase().contains(&query)
                 || e.artist.to_lowercase().contains(&query)
         })
-        .map(|e| e.row(tops.get(&e.song_id)))
+        .map(|e| {
+            let mut r = e.row(tops.get(&e.song_id));
+            r["genre"] = genre_json(&app, e);
+            r
+        })
         .collect();
     Json(json!({"results": results}))
 }
@@ -435,7 +439,11 @@ async fn api_library(AxState(app): AxState<Arc<App>>) -> impl IntoResponse {
     let tops = app.st.top_scores();
     Json(json!({
         "results": app.st.entries.read().unwrap().iter()
-            .map(|e| e.row(tops.get(&e.song_id))).collect::<Vec<_>>()
+            .map(|e| {
+                let mut r = e.row(tops.get(&e.song_id));
+                r["genre"] = genre_json(&app, e);
+                r
+            }).collect::<Vec<_>>()
     }))
 }
 
@@ -504,6 +512,105 @@ async fn api_scores(AxState(app): AxState<Arc<App>>) -> impl IntoResponse {
     Json(json!({"top": tops, "leaders": leaders}))
 }
 
+/// GET /api/suggestions — songs NOT played since boot and not in the
+/// queue, ranked by genre affinity with tonight's plays (port of the
+/// Python app's /api/suggestions). Cold start (no played genres yet)
+/// degrades to a deterministic shuffle of everything unplayed.
+async fn api_suggestions(AxState(app): AxState<Arc<App>>) -> impl IntoResponse {
+    use std::collections::HashSet;
+    let boot = app.st.boot_time;
+    let played: HashSet<i64> = app
+        .st
+        .history
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| h.played_at >= boot)
+        .map(|h| h.song_id)
+        .collect();
+    let busy: HashSet<i64> = {
+        let q = app.st.queue.lock().unwrap();
+        q.iter()
+            .filter(|i| i.status == "queued" || i.status == "playing")
+            .flat_map(|i| [i.entry_id, i.song_id])
+            .collect()
+    };
+    let entries = app.st.entries.read().unwrap().clone();
+    // tonight's genre histogram + kick lookups for played songs that
+    // don't have one yet (backfill covers the catalog, this prioritizes)
+    let mut genre_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &entries {
+        if played.contains(&e.id) || played.contains(&e.song_id) {
+            let g = app.st.genre_of(&e.artist, &e.title);
+            if g.is_empty() {
+                crate::genre::ensure(
+                    &app,
+                    e.artist.clone(),
+                    e.title.clone(),
+                );
+            } else if g != "-" {
+                *genre_counts.entry(g).or_default() += 1;
+            }
+        }
+    }
+    let tops = app.st.top_scores();
+    // weight = how many tonight's plays share this entry's genre;
+    // ties (incl. the cold-start all-zero case) break on a stable
+    // hash of (id, boot) — a fixed shuffle per boot, not per request
+    let mut scored: Vec<(i64, u64, &crate::state::Entry)> = entries
+        .iter()
+        .filter(|e| {
+            !played.contains(&e.id)
+                && !played.contains(&e.song_id)
+                && !busy.contains(&e.id)
+                && !busy.contains(&e.song_id)
+        })
+        .map(|e| {
+            let g = app.st.genre_of(&e.artist, &e.title);
+            let w = if g.is_empty() || g == "-" {
+                0
+            } else {
+                *genre_counts.get(&g).unwrap_or(&0) as i64
+            };
+            (w, hash64(e.id as u64, boot as u64), e)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let results: Vec<Value> = scored
+        .iter()
+        .take(200)
+        .map(|(_, _, e)| {
+            let mut r = e.row(tops.get(&e.song_id));
+            r["genre"] = genre_json(&app, e);
+            r
+        })
+        .collect();
+    Json(json!({"results": results}))
+}
+
+/// FNV-1a pair hash — deterministic per-boot shuffle order.
+fn hash64(a: u64, b: u64) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for v in [a, b] {
+        for byte in v.to_le_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Cached genre as a JSON value — null for unknown/no-match so the
+/// UI only badges real genres.
+fn genre_json(app: &App, e: &crate::state::Entry) -> Value {
+    let g = app.st.genre_of(&e.artist, &e.title);
+    if g.is_empty() || g == "-" {
+        Value::Null
+    } else {
+        json!(g)
+    }
+}
+
 // -- queue -------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -542,9 +649,9 @@ async fn api_queue_add(AxState(app): AxState<Arc<App>>, headers: HeaderMap,
         entries
             .iter()
             .find(|e| e.id == entry_id || e.song_id == entry_id)
-            .map(|e| (e.id, e.is_duet))
+            .map(|e| (e.id, e.is_duet, e.artist.clone(), e.title.clone()))
     };
-    let Some((entry_id, is_duet)) = entry else {
+    let Some((entry_id, is_duet, artist, title)) = entry else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "unknown catalog entry"})),
@@ -577,6 +684,9 @@ async fn api_queue_add(AxState(app): AxState<Arc<App>>, headers: HeaderMap,
         to_flag(&body.vocal_cut),
         to_flag(&body.lyrics_rom),
     );
+    // genre lookup rides along — the Suggested tab gets sharper as
+    // the night goes on (no-op once cached)
+    crate::genre::ensure(&app, artist, title);
     // idle queue auto-starts — same as Python queue_add's tail
     if app.st.now_playing().is_none() {
         app.st.start_next();
@@ -1349,6 +1459,7 @@ async fn api_manage_songs(AxState(app): AxState<Arc<App>>)
                 "chart_source": chart_source,
                 "possible_chart": false,
                 "playing": playing, "queued": queued,
+                "genre": genre_json(&app, e),
                 "size_bytes": size, "has_stem": has_stem,
                 "has_inst": e.inst.is_some(), "processing": false,
             })
@@ -1761,6 +1872,193 @@ async fn api_upload(AxState(app): AxState<Arc<App>>,
     Json(json!({"ok": true, "entry": entry_row})).into_response()
 }
 
+// -- cue (raw YouTube download → queue) ---------------------------------------
+
+#[derive(Deserialize)]
+struct CueBody {
+    url: Option<String>,
+    name: Option<String>,
+}
+
+/// POST /api/cue — grab a single video with yt-dlp and queue it raw.
+/// The Rust app has no prep pipeline (ups-prep is a separate tool),
+/// so "cue" here just means: download → folder-scan picks it up →
+/// queue. Progress rides cue:progress/cue:done/cue:error socket
+/// events like the playlist import.
+async fn api_cue(AxState(app): AxState<Arc<App>>, headers: HeaderMap,
+                 Json(body): Json<CueBody>)
+    -> impl IntoResponse {
+    let (sid, _) = ensure_sid(&app, &headers);
+    let url = body.url.unwrap_or_default().trim().to_string();
+    if url.is_empty() {
+        return (StatusCode::BAD_REQUEST,
+                Json(json!({"error": "url required"})))
+            .into_response();
+    }
+    let mut perf_id = sess(&app, &sid).performer_id;
+    if let Some(name) = body.name.as_ref().map(|n| n.trim().to_string()) {
+        if !name.is_empty() {
+            perf_id = Some(app.st.add_performer(&name[..name.len().min(24)]).id);
+        }
+    }
+    let Some(perf_id) = perf_id else {
+        return (StatusCode::BAD_REQUEST,
+                Json(json!({"error": "join with a display name first"})))
+            .into_response();
+    };
+    let job = format!("{:x}", crate::state::now_secs() as u64 & 0xffff_ffff);
+    let app2 = app.clone();
+    let job2 = job.clone();
+    tokio::spawn(async move { cue_job(app2, url, perf_id, job2).await });
+    Json(json!({"ok": true, "job": job}))
+        .into_response()
+}
+
+/// yt-dlp metadata probe — same extractor args the Python provider
+/// needs (android client dodges the PO-token wall on the web client).
+async fn ytdlp_json(url: &str, extra: &[&str]) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.arg("--extractor-args")
+        .arg("youtube:player_client=android")
+        .args(extra)
+        .arg(url);
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+async fn cue_emit(app: &App, job: &str, ev: &str, data: Value) {
+    let mut d = data;
+    d["job"] = json!(job);
+    let _ = app.io.emit(ev, &d).await;
+}
+
+async fn cue_job(app: Arc<App>, url: String, perf_id: i64, job: String) {
+    cue_emit(&app, &job, "cue:progress",
+             json!({"stage": "info", "msg": "Reading video info…"})).await;
+    let Some(meta) = ytdlp_json(&url, &["-J", "--no-playlist"]).await
+    else {
+        cue_emit(&app, &job, "cue:error",
+                 json!({"error":
+                     "yt-dlp couldn't read that URL (is yt-dlp installed?)"}))
+            .await;
+        return;
+    };
+    let video_id = meta["id"].as_str().unwrap_or("").to_string();
+    let vtitle = meta["title"].as_str().unwrap_or("Untitled").to_string();
+    // "Artist - Title (…)" titles split cleanly; otherwise the channel
+    // is the best artist guess we have
+    let (artist, title) = match vtitle.split_once(" - ") {
+        Some((a, t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
+            (a.trim().to_string(), t.trim().to_string())
+        }
+        _ => {
+            let ch = meta["uploader"]
+                .as_str()
+                .or_else(|| meta["channel"].as_str())
+                .unwrap_or("Unknown");
+            (ch.to_string(), vtitle.clone())
+        }
+    };
+    // re-cueing a video already on the stick just queues it — no
+    // need to pull the file again
+    let existing = {
+        let entries = app.st.entries.read().unwrap();
+        entries
+            .iter()
+            .find(|e| !video_id.is_empty() && e.source_id == video_id)
+            .map(|e| e.id)
+    };
+    if let Some(entry_id) = existing {
+        finish_cue(&app, &job, entry_id, perf_id,
+                   &format!("{artist} - {title}"), true).await;
+        return;
+    }
+    let dir = app.st.root().join(format!(
+        "{} - {}",
+        sanitize_stem(&artist),
+        sanitize_stem(&title)
+    ));
+    if std::fs::create_dir_all(&dir).is_err() {
+        cue_emit(&app, &job, "cue:error",
+                 json!({"error": "could not create song folder"})).await;
+        return;
+    }
+    let tmpl = dir.join("yt-%(id)s.%(ext)s");
+    cue_emit(&app, &job, "cue:progress",
+             json!({"stage": "download",
+                    "msg": format!("Downloading {artist} — {title}…")}))
+        .await;
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.arg("--extractor-args")
+        .arg("youtube:player_client=android")
+        .args(["-f", "bv*+ba/b", "--merge-output-format", "mp4",
+               "--no-playlist", "-o"])
+        .arg(tmpl.to_string_lossy().to_string())
+        .arg(&url);
+    let ok = matches!(cmd.output().await, Ok(o) if o.status.success());
+    if !ok {
+        cue_emit(&app, &job, "cue:error",
+                 json!({"error": "yt-dlp download failed"})).await;
+        return;
+    }
+    // the folder scan picks up yt-<id>.mp4 as provider=youtube
+    cue_emit(&app, &job, "cue:progress",
+             json!({"stage": "scan", "msg": "Adding to library…"})).await;
+    let app2 = app.clone();
+    let vid = video_id.clone();
+    let _ = tokio::task::spawn_blocking(move || app2.st.rescan()).await;
+    let entry_id = {
+        let entries = app.st.entries.read().unwrap();
+        entries
+            .iter()
+            .find(|e| {
+                e.source_id == vid
+                    || e.media
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().starts_with(
+                            format!("yt-{vid}").as_str()))
+                        .unwrap_or(false)
+            })
+            .map(|e| e.id)
+    };
+    match entry_id {
+        Some(id) => {
+            finish_cue(&app, &job, id, perf_id,
+                       &format!("{artist} - {title}"), false).await;
+        }
+        None => {
+            cue_emit(&app, &job, "cue:error",
+                     json!({"error":
+                         "downloaded but the library scan didn't pick it up"}))
+                .await;
+        }
+    }
+}
+
+/// Queue the cued entry + auto-start an idle queue — same tail as
+/// api_playlist's per-song path.
+async fn finish_cue(app: &Arc<App>, job: &str, entry_id: i64,
+                    perf_id: i64, label: &str, already: bool) {
+    let qid = app.st.queue_add(
+        entry_id, perf_id, None, String::new(), None, None,
+    );
+    let (artist, title) = crate::state::split_artist_title(label);
+    crate::genre::ensure(app, artist, title);
+    if app.st.now_playing().is_none() {
+        app.st.start_next();
+        Box::pin(sock::push_now_playing(app)).await;
+    } else {
+        let _ = app.io.emit("state", &app.st.snapshot()).await;
+    }
+    cue_emit(app, job, "cue:done", json!({
+        "title": label, "queue_item_id": qid,
+        "already": already,
+    })).await;
+}
+
 /// POST /api/playlist — expand a remote playlist via yt-dlp
 /// (flat-playlist) and queue every song already in the library.
 /// The Rust app has no download provider, so entries without a local
@@ -1901,6 +2199,7 @@ pub fn router(app: Arc<App>, sio_layer: socketioxide::layer::SocketIoLayer) -> R
         .route("/api/search", get(api_search))
         .route("/api/library", get(api_library))
         .route("/api/scores", get(api_scores))
+        .route("/api/suggestions", get(api_suggestions))
         .route("/api/catalog/rescan", post(api_catalog_rescan))
         // queue
         .route("/api/queue", get(api_queue_list).post(api_queue_add))
@@ -1941,6 +2240,7 @@ pub fn router(app: Arc<App>, sio_layer: socketioxide::layer::SocketIoLayer) -> R
                    axum::extract::DefaultBodyLimit::max(
                        UPLOAD_MAX_BYTES)))
         .route("/api/playlist", post(api_playlist))
+        .route("/api/cue", post(api_cue))
         .layer(sio_layer)
         .with_state(app)
 }

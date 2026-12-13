@@ -4989,6 +4989,7 @@ dependencies = [
  "cpal",
  "minijinja",
  "qrcode",
+ "reqwest",
  "rodio",
  "rust-embed",
  "serde",

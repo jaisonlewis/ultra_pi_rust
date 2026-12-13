@@ -262,6 +262,10 @@ struct Persisted {
     /// room-default voice FX for sessions with no performer identity
     #[serde(default)]
     room_fx: FxProfile,
+    /// genre key -> iTunes primary genre ('-' = looked up, no match).
+    /// Powers the Suggested tab; filled lazily by crate::genre.
+    #[serde(default)]
+    genres: BTreeMap<String, String>,
 }
 
 pub struct State {
@@ -312,6 +316,12 @@ pub struct State {
     pub music_volume: Mutex<f64>,
     /// room-default voice FX (no performer identity on the session)
     pub room_fx: Mutex<FxProfile>,
+    /// genre key -> iTunes primary genre ('-' = no match). Persisted
+    /// via ups-state.json; see crate::genre.
+    pub genres: Mutex<BTreeMap<String, String>>,
+    /// process start (epoch secs) — "played tonight" boundary for
+    /// /api/suggestions; history survives restarts, this doesn't
+    pub boot_time: f64,
 }
 
 #[derive(Clone)]
@@ -362,6 +372,8 @@ impl State {
             mic_echo_ms: Mutex::new(120),
             music_volume: Mutex::new(1.0),
             room_fx: Mutex::new(FxProfile::default()),
+            genres: Mutex::new(BTreeMap::new()),
+            boot_time: now_secs(),
         };
         st.restore();
         st
@@ -433,6 +445,7 @@ impl State {
             *self.music_volume.get_mut().unwrap() = v;
         }
         *self.room_fx.get_mut().unwrap() = p.room_fx;
+        *self.genres.get_mut().unwrap() = p.genres;
     }
 
     pub fn persist(&self) {
@@ -462,12 +475,13 @@ impl State {
         let mic_echo_ms = Some(*self.mic_echo_ms.lock().unwrap());
         let music_volume = Some(*self.music_volume.lock().unwrap());
         let room_fx = self.room_fx.lock().unwrap().clone();
+        let genres = self.genres.lock().unwrap().clone();
         let p = Persisted {
             performers, queue, history, next_performer,
             next_queue_item, host_performer_id, sync_offsets,
             sync_offset_charts, autosync_mic, output_target,
             mic_delay_ms, display_delay_ms, performer_fx, mic_volume,
-            mic_muted, mic_echo_ms, music_volume, room_fx,
+            mic_muted, mic_echo_ms, music_volume, room_fx, genres,
         };
         let path = self.state_path.read().unwrap().clone();
         let tmp = path.with_extension("tmp");
@@ -656,6 +670,33 @@ impl State {
 
     pub fn set_autosync_mic(&self, on: bool) {
         *self.autosync_mic.lock().unwrap() = on;
+        self.persist();
+    }
+
+    // -- genre ---------------------------------------------------------------
+    /// Cached genre for an artist/title pair — "" when never looked up,
+    /// "-" when iTunes had no confident match. Keyed by crate::genre::key.
+    pub fn genre_of(&self, artist: &str, title: &str) -> String {
+        self.genres
+            .lock()
+            .unwrap()
+            .get(&crate::genre::key(artist, title))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Store a lookup result ('-' sentinel for no-match) and persist.
+    pub fn set_genre(&self, artist: &str, title: &str, genre: &str) {
+        let key = crate::genre::key(artist, title);
+        {
+            let mut g = self.genres.lock().unwrap();
+            // don't downgrade a known genre; ''/'-' may be overwritten
+            match g.get(&key).map(|s| s.as_str()) {
+                Some(v) if !v.is_empty() && v != "-" => return,
+                _ => {}
+            }
+            g.insert(key, genre.to_string());
+        }
         self.persist();
     }
 

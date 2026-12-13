@@ -3,6 +3,7 @@
 //! drives <video> on /tv, and player:position ticks feed scoring.
 
 mod audio;
+mod genre;
 mod mic;
 mod monitor;
 mod sock;
@@ -205,6 +206,14 @@ fn main() {
                 });
             }
             sock::register(&io, app.clone());
+            // genre backfill — serial iTunes lookups at ~1.2s each;
+            // offline it backs off and retries (crate::genre)
+            {
+                let a = app.clone();
+                tokio::spawn(async move {
+                    crate::genre::backfill(a).await;
+                });
+            }
             // hot rescan — drop a folder on the stick and it shows up
             // without a restart. UPS_RESCAN_SEC=0 disables.
             let rescan_sec = std::env::var("UPS_RESCAN_SEC")

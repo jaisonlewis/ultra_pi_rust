@@ -24,6 +24,7 @@
 <main id="remote" class="hidden">
   <nav class="tabs">
     <button data-tab="search" class="tab active">Search</button>
+    <button data-tab="suggest" class="tab">Suggested</button>
     <button data-tab="queue" class="tab">Queue</button>
     <button data-tab="now" class="tab">Now playing</button>
     <button data-tab="songs" class="tab">Local</button>
@@ -40,6 +41,11 @@
       <input id="playlist-url" type="url" placeholder="YouTube playlist URL…">
       <button type="submit">Import</button>
     </form>
+    <form id="cue-form" class="row">
+      <input id="cue-url" type="url" placeholder="YouTube video URL — cue it raw…">
+      <button type="submit">Cue</button>
+    </form>
+    <p id="cue-status" class="muted hidden"></p>
     <p id="playlist-status" class="muted hidden"></p>
     <div id="browse-filters" class="chips">
       <button class="chip active" data-f="all">All</button>
@@ -50,6 +56,14 @@
     </div>
     <p id="song-count" class="muted"></p>
     <ul id="results" class="results"></ul>
+  </section>
+
+  <section id="tab-suggest" class="tab-panel hidden">
+    <p class="muted">Not sung since boot, ranked toward the genres
+      played tonight. Tap a song to queue it.</p>
+    <ul id="suggest-results" class="results"></ul>
+    <p id="suggest-empty" class="muted hidden">Everything playable has
+      been sung — or the library is still small.</p>
   </section>
 
   <section id="tab-queue" class="tab-panel hidden">

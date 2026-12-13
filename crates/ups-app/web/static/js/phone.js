@@ -386,6 +386,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     $("#tab-" + btn.dataset.tab).classList.remove("hidden");
     if (btn.dataset.tab === "scores") loadScores();
     if (btn.dataset.tab === "songs") loadSongs();
+    if (btn.dataset.tab === "suggest") loadSuggestions();
   });
 });
 
@@ -417,7 +418,7 @@ function renderSongs(rows) {
     if (!groups.has(r.song_id)) {
       groups.set(r.song_id, { id: r.song_id, artist: r.artist,
                               title: r.title, is_duet: r.is_duet,
-                              entries: [] });
+                              genre: r.genre || null, entries: [] });
     }
     groups.get(r.song_id).entries.push(r);
   });
@@ -438,6 +439,7 @@ function renderSongs(rows) {
       `<div class="row" style="justify-content:space-between;` +
       `align-items:flex-start;gap:.4rem">` +
       `<div style="min-width:0"><b>${g.title}</b> — ${g.artist}` +
+      (g.genre ? ` <span class="badge duet">${g.genre}</span>` : "") +
       (g.is_duet ? ' <span class="badge duet">duet</span>' : "") +
       `<br><span class="muted">${g.entries.length} version` +
       `${g.entries.length === 1 ? "" : "s"}</span></div>` +
@@ -589,7 +591,8 @@ function resultRow(r) {
     ? `<div class="topscore" title="Record held by ${r.top_scorer}">🏆 ${r.top_scorer}<br>${r.top_score}</div>` : "";
   li.innerHTML = thumb +
     `<div class="meta"><div class="title">${r.title}</div>` +
-    `<div class="muted">${r.artist}${r.provider === "youtube" ? " · YouTube" : ""}` +
+    `<div class="muted">${r.artist}${r.genre ? " · " + r.genre : ""}` +
+    `${r.provider === "youtube" ? " · YouTube" : ""}` +
     (r.karaoke === true ? ' <span class="badge video-only">karaoke</span>'
       : r.karaoke === false ? ' <span class="badge scoring">original</span>' : "") +
     (r.in_library ? ' <span class="badge scoring">in library</span>' : "") +
@@ -646,6 +649,52 @@ $("#search-form").addEventListener("submit", (e) => {
   runSearch($("#search-q").value);
 });
 runSearch(""); // show library on open
+
+/* suggested songs — unplayed since boot, genre-weighted toward
+   tonight's plays (server ranks; we just render the same rows) */
+async function loadSuggestions() {
+  const ul = $("#suggest-results");
+  try {
+    const { results } = await api("/api/suggestions");
+    ul.innerHTML = "";
+    results.forEach((r) => ul.appendChild(resultRow(r)));
+    $("#suggest-empty").classList.toggle("hidden", results.length > 0);
+  } catch (e) { /* offline */ }
+}
+
+/* cue — paste a YouTube video URL, it downloads raw and queues */
+$("#cue-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = $("#cue-url").value.trim();
+  if (!url) return;
+  const st = $("#cue-status");
+  st.classList.remove("hidden");
+  st.textContent = "Cueing…";
+  try {
+    await api("/api/cue", "POST", { url, name: myName || undefined });
+  } catch (err) {
+    st.textContent = err.message;
+  }
+});
+socket.on("cue:progress", (p) => {
+  const st = $("#cue-status");
+  st.classList.remove("hidden");
+  st.textContent = p.msg || "Cueing…";
+});
+socket.on("cue:done", (d) => {
+  const st = $("#cue-status");
+  st.classList.remove("hidden");
+  st.textContent = d.already
+    ? `"${d.title}" was already in the library — queued`
+    : `Queued "${d.title}"`;
+  $("#cue-url").value = "";
+  toast(`Cued: ${d.title}`);
+});
+socket.on("cue:error", (d) => {
+  const st = $("#cue-status");
+  st.classList.remove("hidden");
+  st.textContent = d.error || "Cue failed";
+});
 
 /* playlist import — expands server-side; songs queue one at a time
    through the serial download pipeline */

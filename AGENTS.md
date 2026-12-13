@@ -59,6 +59,27 @@
   and `run_batch`'s imported-chart branch. `--no-separate` disables
   the stem rescue.
 
+## Cue / suggestions / genre (ups-app)
+
+- `POST /api/cue {url, name?}` — single YouTube video → yt-dlp download
+  into `<root>/<Artist> - <Title>/yt-<id>.mp4` (folder scan picks it
+  up as provider=youtube) → rescan → auto-queue. Re-cueing an
+  existing `source_id` skips the download. Needs `yt-dlp` on PATH —
+  same requirement as `/api/playlist`; uses
+  `--extractor-args youtube:player_client=android`. Progress rides
+  `cue:progress`/`cue:done`/`cue:error` socket events. There is no
+  prep pipeline in ups-app — "cue" IS the raw play.
+- Genre: `State.genres` persists in `ups-state.json` keyed by
+  `genre::key(artist,title)` (cleaned lowercase). iTunes
+  `primaryGenreName` via reqwest; `"-"` = looked up, no match.
+  `genre::ensure` fires on queue + for played songs from
+  `/api/suggestions`; `genre::backfill` walks the catalog at ~1.2s
+  from main() with exponential offline backoff.
+- `GET /api/suggestions` — excludes songs played since boot
+  (`history.played_at >= boot_time`) and queued/playing; ranks by
+  genre overlap with tonight's plays, hash-shuffled otherwise.
+  Phone UI: Suggested tab + Cue form (search tab).
+
 ## House rules
 
 - No attribution trailers (`Co-Authored-By`, `Generated with`) in commits.
